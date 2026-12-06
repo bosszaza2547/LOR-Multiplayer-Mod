@@ -5,7 +5,6 @@
 	"contentfolder"		"C:\\Users\\ASUS\\Desktop\\Mr Boss Works\\Library of Ruina Multiplayer Mod\\dist\\Workshop"
 	"previewfile"		"C:\\Users\\ASUS\\Desktop\\Mr Boss Works\\Library of Ruina Multiplayer Mod\\preview.png"
 	"visibility"		"1"
-	"title"		"Ruina Simple Co-op (v1.0.0-beta)"
-	"description"		"Lightweight Host-Authoritative PvE Co-op multiplayer mod for Library of Ruina (1-5 Librarians). Supports Steam P2P (Valve SDR Relay + Friends Invite) and TCP (LAN / Radmin VPN). Press F6 in-game to open the Co-op menu. NOTE: This mod is 100% AI-assisted / vibe-coded and provided AS IS under the MIT License."
-	"changenote"		"v1.0.0-beta initial release"
+	"title"		"Ruina Simple Co-op (v1.0.1-beta)"
+	"changenote"		"v1.0.1-beta: Fix Client selection snapping back to Patron on loadout edits; prevent Host updates from interrupting Client deck/customize screens; sync Client Appearance Projection & Workshop Skin IDs; fix Battle Symbol hide/show toggle for Host and Client."
 }

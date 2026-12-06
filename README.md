@@ -1,8 +1,9 @@
-# Ruina Simple Co-op (`v1.0.0-beta`)
+# Ruina Simple Co-op (`v1.0.1-beta`)
 
 A lightweight, **Host-Authoritative PvE Co-op** multiplayer mod for **Library of Ruina** supporting **1–5 Librarians** over **Steam P2P** (Valve SDR Relay & Steam Friends Invite) or **TCP** (LAN / Radmin VPN / local testing).
 
-Press **`F6`** in-game to toggle the Co-op overlay menu.
+- **Steam Workshop:** https://steamcommunity.com/sharedfiles/filedetails/?id=3852003201
+- Press **`F6`** in-game to open/close the Co-op overlay menu.
 
 ---
 
@@ -66,7 +67,7 @@ Press **`F6`** in-game to toggle the Co-op overlay menu.
 ## 🧩 Compatibility
 
 - **Generally Compatible:**
-  - Standard content mods adding new **Key Pages**, **Combat Pages**, or **Custom Skins**, as long as every player has the same mods installed and enabled.
+  - Standard content mods adding new **Key Pages**, **Combat Pages**, or **Custom Workshop Skins** (skin IDs sync automatically when both players subscribe to the same Workshop skin, and fall back safely if missing locally), as long as every player has the same mods installed and enabled.
 - **Known Risks / Likely Conflicts:**
   - **BaseMod** or other mods bundling a conflicting version of `0Harmony.dll`.
   - Mods that heavily patch `StageController`, `LevelUpUI` (Abnormality / E.G.O selection), `SaveManager`, or `UIBattleSettingPanel`.
