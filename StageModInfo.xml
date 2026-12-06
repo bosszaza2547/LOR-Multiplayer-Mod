@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<NormalInvitation xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <Version>1.1</Version>
+  <Workshop>
+    <ID>local.ruinasimplecoop</ID>
+    <Title>Ruina Simple Co-op</Title>
+    <Description>Lightweight Host-Authoritative PvE Co-op multiplayer mod for Library of Ruina.</Description>
+    <Tag />
+    <PreviewImage />
+  </Workshop>
+  <InvitationFile>
+    <EquipPage_Librarian Exist="true">
+      <Path>\Data\EquipPage_Librarian.xml</Path>
+    </EquipPage_Librarian>
+    <CardInfo Exist="true">
+      <Path>\Data\CardInfo.xml</Path>
+    </CardInfo>
+    <Passive Exist="true">
+      <Path>\Data\PassiveList.xml</Path>
+    </Passive>
+  </InvitationFile>
+</NormalInvitation>

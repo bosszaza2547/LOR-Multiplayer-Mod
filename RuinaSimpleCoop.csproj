@@ -1,0 +1,83 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <AssemblyName>RuinaSimpleCoop</AssemblyName>
+    <RootNamespace>RuinaSimpleCoop</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <OutputPath>bin\$(Configuration)\</OutputPath>
+
+    <!-- Game paths -->
+    <RuinaGameDir Condition="'$(RuinaGameDir)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Library Of Ruina</RuinaGameDir>
+    <RuinaManagedDir>$(RuinaGameDir)\LibraryOfRuina_Data\Managed</RuinaManagedDir>
+    <RuinaModsDir>$(RuinaGameDir)\LibraryOfRuina_Data\Mods\RuinaSimpleCoop</RuinaModsDir>
+    <HarmonyDllPath Condition="'$(HarmonyDllPath)' == ''">C:\Program Files (x86)\Steam\steamapps\workshop\content\1256670\2603522001\Assemblies\0Harmony.dll</HarmonyDllPath>
+
+    <!-- Compile directly against the game's Mono/Unity framework DLLs (no NuGet needed) -->
+    <FrameworkPathOverride>$(RuinaManagedDir)</FrameworkPathOverride>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="Assembly-CSharp">
+      <HintPath>$(RuinaManagedDir)\Assembly-CSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine">
+      <HintPath>$(RuinaManagedDir)\UnityEngine.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.CoreModule">
+      <HintPath>$(RuinaManagedDir)\UnityEngine.CoreModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.IMGUIModule">
+      <HintPath>$(RuinaManagedDir)\UnityEngine.IMGUIModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.InputLegacyModule">
+      <HintPath>$(RuinaManagedDir)\UnityEngine.InputLegacyModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.JSONSerializeModule">
+      <HintPath>$(RuinaManagedDir)\UnityEngine.JSONSerializeModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.TextRenderingModule">
+      <HintPath>$(RuinaManagedDir)\UnityEngine.TextRenderingModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.UI">
+      <HintPath>$(RuinaManagedDir)\UnityEngine.UI.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="UnityEngine.UIModule">
+      <HintPath>$(RuinaManagedDir)\UnityEngine.UIModule.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Facepunch.Steamworks.Win64">
+      <HintPath>$(RuinaManagedDir)\Facepunch.Steamworks.Win64.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(HarmonyDllPath)</HintPath>
+      <Private>true</Private>
+    </Reference>
+  </ItemGroup>
+
+  <Target Name="DeployToRuinaMods" AfterTargets="Build" Condition="'$(SkipModDeploy)' != 'true' and Exists('$(RuinaGameDir)\LibraryOfRuina_Data')">
+    <ItemGroup>
+      <ModDataFiles Include="$(ProjectDir)Data\**\*" />
+      <ModStaticInfoFiles Include="$(ProjectDir)StaticInfo\**\*" />
+      <ModResourceFiles Include="$(ProjectDir)Resource\**\*" />
+    </ItemGroup>
+    <MakeDir Directories="$(RuinaModsDir)\Assemblies" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(RuinaModsDir)\Assemblies" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="$(HarmonyDllPath)" DestinationFolder="$(RuinaModsDir)\Assemblies" SkipUnchangedFiles="true" Condition="Exists('$(HarmonyDllPath)')" />
+    <Copy SourceFiles="$(ProjectDir)StageModInfo.xml" DestinationFolder="$(RuinaModsDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(ModDataFiles)" DestinationFiles="@(ModDataFiles->'$(RuinaModsDir)\Data\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(ModStaticInfoFiles)" DestinationFiles="@(ModStaticInfoFiles->'$(RuinaModsDir)\StaticInfo\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(ModResourceFiles)" DestinationFiles="@(ModResourceFiles->'$(RuinaModsDir)\Resource\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

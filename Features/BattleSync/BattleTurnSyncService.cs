@@ -1,0 +1,418 @@
+using System;
+using System.Collections.Generic;
+using RuinaSimpleCoop.Core;
+using RuinaSimpleCoop.Features.EmotionEgo;
+using RuinaSimpleCoop.Features.Lobby;
+using RuinaSimpleCoop.Network;
+using RuinaSimpleCoop.Network.Packets;
+using UnityEngine;
+
+namespace RuinaSimpleCoop.Features.BattleSync
+{
+    /// <summary>
+    /// Coordinates Battle Ready indicators, Host-only Turn Start, battle lifecycle state,
+    /// and Disconnect Takeover / Reconnect recovery.
+    /// </summary>
+    public static class BattleTurnSyncService
+    {
+        private static readonly Queue<BattleTurnStartSyncPacket> PendingTurnStarts = new Queue<BattleTurnStartSyncPacket>();
+        private static readonly Queue<BattleRollDiceSyncPacket> PendingRollActions = new Queue<BattleRollDiceSyncPacket>();
+        private static bool _isBattleSceneActive;
+        private static bool _pendingHostPostBattleRestore;
+        private static float _hostPostBattleRestoreAt;
+
+        public static bool IsApplyingTurnStart { get; private set; }
+        public static bool IsApplyingRollSync { get; private set; }
+        public static bool IsBattleActive =>
+            _isBattleSceneActive &&
+            StageController.Instance != null &&
+            StageController.Instance.State == StageController.StageState.Battle;
+        public static bool IsInCardSelectionPhase =>
+            IsBattleActive && StageController.Instance.Phase == StageController.StagePhase.ApplyLibrarianCardPhase;
+
+        public static void Reset()
+        {
+            PendingTurnStarts.Clear();
+            PendingRollActions.Clear();
+            _isBattleSceneActive = false;
+            _pendingHostPostBattleRestore = false;
+            BattleRoundStateSyncService.Reset();
+            BattleCardSyncService.ClearPendingCardActions();
+            PerPlayerEmotionService.Reset();
+            IsApplyingTurnStart = false;
+            IsApplyingRollSync = false;
+            CoopSessionState.IsWaitingForBattleEnd = false;
+        }
+
+        public static void OnBattleStarted()
+        {
+            // Do NOT clear PendingRollActions here — Host may have already rolled dice
+            // before Client finished loading into StartBattle!
+            _isBattleSceneActive = true;
+            PendingTurnStarts.Clear();
+            PerPlayerEmotionService.OnBattleStarted();
+            ResetAllBattleReadyFlags(broadcast: false);
+
+            if (CoopSessionState.Role == CoopRole.Host)
+            {
+                BattleRngAndSpeedService.HostGenerateAndBroadcastSeed(BattleSeedPhase.StartBattle, 0);
+                BattleRngAndSpeedService.HostBroadcastTimeLevel(BattleRngAndSpeedService.GetCurrentTimeLevel());
+            }
+        }
+
+        public static void OnRoundStarted(int roundTurn)
+        {
+            while (PendingTurnStarts.Count > 0 && PendingTurnStarts.Peek().RoundTurn < roundTurn)
+            {
+                PendingTurnStarts.Dequeue();
+            }
+            ResetAllBattleReadyFlags(broadcast: CoopSessionState.Role == CoopRole.Host);
+        }
+
+        public static void OnBattleEnded()
+        {
+            _isBattleSceneActive = false;
+            PendingTurnStarts.Clear();
+            PendingRollActions.Clear();
+            BattleRngAndSpeedService.Reset();
+            BattleRoundStateSyncService.Reset();
+            PerPlayerEmotionService.Reset();
+            ResetAllBattleReadyFlags(broadcast: false);
+
+            if (CoopSessionState.Role == CoopRole.Host)
+            {
+                // Defer roster rebuild & snapshot broadcast until the battle scene has fully closed
+                // so we never mutate UI panels mid-scene-transition (which causes a post-battle freeze).
+                _pendingHostPostBattleRestore = true;
+                _hostPostBattleRestoreAt = Time.realtimeSinceStartup + 0.6f;
+            }
+            else if (CoopSessionState.Role == CoopRole.Client)
+            {
+                CoopSessionState.IsWaitingForBattleEnd = false;
+            }
+        }
+
+        public static void TickHost()
+        {
+            if (CoopSessionState.Role != CoopRole.Host) return;
+            if (!_pendingHostPostBattleRestore) return;
+            if (IsBattleActive) return;
+            if (Time.realtimeSinceStartup < _hostPostBattleRestoreAt) return;
+
+            _pendingHostPostBattleRestore = false;
+            try
+            {
+                CoopLobbyManager.HostOnBattleEndedRestoreReconnects();
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[RuinaSimpleCoop] TickHost post-battle restore warning: {ex.Message}");
+            }
+        }
+
+        public static void SetLocalBattleReady(bool ready)
+        {
+            if (CoopSessionState.Role == CoopRole.Offline) return;
+
+            if (CoopSessionState.Role == CoopRole.Host)
+            {
+                var local = CoopSessionState.GetLocalPlayer();
+                if (local != null)
+                {
+                    local.IsBattleReady = ready;
+                    CoopLobbyManager.HostBroadcastCurrentLobbyState(null);
+                }
+                return;
+            }
+
+            if (CoopSessionState.Role == CoopRole.Client)
+            {
+                var local = CoopSessionState.GetLocalPlayer();
+                if (local != null) local.IsBattleReady = ready;
+
+                var pkt = new BattleReadyTogglePacket
+                {
+                    PlayerId = CoopSessionState.LocalPlayerId,
+                    IsReady = ready
+                };
+                CoopLobbyManager.ClientSend(PacketType.BattleReadyToggle, JsonUtility.ToJson(pkt));
+            }
+        }
+
+        public static void HostHandleBattleReadyToggle(LobbyPlayerState sender, BattleReadyTogglePacket pkt)
+        {
+            if (CoopSessionState.Role != CoopRole.Host || sender == null || pkt == null) return;
+            sender.IsBattleReady = pkt.IsReady;
+            CoopLobbyManager.HostBroadcastCurrentLobbyState(
+                $"{sender.PlayerName} is {(pkt.IsReady ? "Ready for combat" : "still picking cards")}.");
+        }
+
+        /// <summary>
+        /// Called on Host right when CompleteApplyingLibrarianCardPhase begins.
+        /// Captures the authoritative card assignments for all librarians + generates combat RNG seed
+        /// and broadcasts to all Clients so their turn resolution starts in lockstep.
+        /// </summary>
+        public static void HostBroadcastTurnStart(bool auto)
+        {
+            if (CoopSessionState.Role != CoopRole.Host) return;
+
+            var stage = StageController.Instance;
+            int roundTurn = stage != null ? stage.RoundTurn : 0;
+            int combatSeed = BattleRngAndSpeedService.GenerateSeed(roundTurn, BattleSeedPhase.CombatStart);
+            BattleRngAndSpeedService.ApplySeed(combatSeed);
+
+            var pkt = new BattleTurnStartSyncPacket
+            {
+                RoundTurn = roundTurn,
+                CombatSeed = combatSeed,
+                Auto = auto,
+                Assignments = BattleCardSyncService.CaptureAllLibrarianAssignments()
+            };
+
+            CoopLobbyManager.HostBroadcast(PacketType.BattleTurnStartSync, PacketSerializer.Serialize(pkt));
+            CoopSessionState.StatusMessage = $"Combat started (Round {roundTurn}).";
+        }
+
+        public static void HostBroadcastRollDiceAction(int action)
+        {
+            if (CoopSessionState.Role != CoopRole.Host) return;
+            var stage = StageController.Instance;
+            var pkt = new BattleRollDiceSyncPacket
+            {
+                Action = action,
+                RoundTurn = stage != null ? stage.RoundTurn : 0,
+                StagePhase = stage != null ? (int)stage.Phase : -1
+            };
+            CoopLobbyManager.HostBroadcast(PacketType.BattleRollDiceSync, JsonUtility.ToJson(pkt));
+        }
+
+        public static void ClientReceiveRollDiceAction(BattleRollDiceSyncPacket pkt)
+        {
+            if (CoopSessionState.Role != CoopRole.Client || pkt == null) return;
+            PendingRollActions.Enqueue(pkt);
+            TryApplyPendingRollActionOnClient();
+        }
+
+        public static void ClientReceiveTurnStart(BattleTurnStartSyncPacket pkt)
+        {
+            if (CoopSessionState.Role != CoopRole.Client || pkt == null) return;
+            PendingTurnStarts.Enqueue(pkt);
+            TryApplyPendingTurnStartOnClient();
+        }
+
+        public static void ClientHandleBattleStateNotice(BattleStateNoticePacket pkt)
+        {
+            if (CoopSessionState.Role != CoopRole.Client || pkt == null) return;
+            CoopSessionState.IsWaitingForBattleEnd = pkt.WaitingForBattleEnd;
+            if (!string.IsNullOrEmpty(pkt.Notice))
+            {
+                CoopSessionState.StatusMessage = pkt.Notice;
+            }
+        }
+
+        /// <summary>
+        /// Called every frame from CoopRuntimeBehaviour.Update() on Client to advance
+        /// Speed Dice Roll / ApplyLibrarianCardPhase as soon as the Host's sync arrives.
+        /// </summary>
+        public static void TickClient()
+        {
+            if (CoopSessionState.Role != CoopRole.Client) return;
+            BattleRoundStateSyncService.TickClient();
+            BattleCardSyncService.FlushPendingClientCardActions();
+            if (PendingRollActions.Count > 0)
+            {
+                TryApplyPendingRollActionOnClient();
+            }
+            if (PendingTurnStarts.Count > 0)
+            {
+                TryApplyPendingTurnStartOnClient();
+            }
+        }
+
+        private static void TryApplyPendingRollActionOnClient()
+        {
+            if (PendingRollActions.Count == 0) return;
+            var stage = StageController.Instance;
+            if (stage == null || stage.State != StageController.StageState.Battle) return;
+
+            while (PendingRollActions.Count > 0)
+            {
+                var pkt = PendingRollActions.Peek();
+
+                // Discard stale actions from earlier rounds
+                if (pkt.RoundTurn < stage.RoundTurn)
+                {
+                    PendingRollActions.Dequeue();
+                    continue;
+                }
+
+                // Wait until Client reaches the same round
+                if (stage.RoundTurn < pkt.RoundTurn) return;
+
+                // If Client already rolled dice or moved into CardSelection / Combat, drop stale roll/skip actions for this round
+                if (stage.Phase != StageController.StagePhase.RoundStartPhase_UI &&
+                    stage.Phase != StageController.StagePhase.RoundStartPhase_System)
+                {
+                    PendingRollActions.Dequeue();
+                    continue;
+                }
+
+                // SkipRoundStartUI (Action 1) only executes in RoundStartPhase_UI (0).
+                // If Client is already in RoundStartPhase_System (1), drop the stale Skip so StopSpeedDiceRoll behind it isn't blocked!
+                if (pkt.Action == 1)
+                {
+                    if (stage.Phase == StageController.StagePhase.RoundStartPhase_System)
+                    {
+                        PendingRollActions.Dequeue();
+                        continue;
+                    }
+                }
+                // StopSpeedDiceRoll (Action 0) only executes in RoundStartPhase_System (1).
+                // If Client is still in RoundStartPhase_UI (0), skip the intro UI first so next tick rolls dice immediately.
+                else if (pkt.Action == 0)
+                {
+                    if (stage.Phase == StageController.StagePhase.RoundStartPhase_UI)
+                    {
+                        try
+                        {
+                            IsApplyingRollSync = true;
+                            stage.SkipRoundStartUI();
+                        }
+                        catch { }
+                        finally { IsApplyingRollSync = false; }
+                        return;
+                    }
+                }
+
+                PendingRollActions.Dequeue();
+
+                try
+                {
+                    IsApplyingRollSync = true;
+                    if (pkt.Action == 0)
+                    {
+                        stage.StopSpeedDiceRoll();
+                    }
+                    else if (pkt.Action == 1)
+                    {
+                        stage.SkipRoundStartUI();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[RuinaSimpleCoop] TryApplyPendingRollActionOnClient warning: {ex.Message}");
+                }
+                finally
+                {
+                    IsApplyingRollSync = false;
+                }
+            }
+        }
+
+        private static void TryApplyPendingTurnStartOnClient()
+        {
+            if (PendingTurnStarts.Count == 0) return;
+            var stage = StageController.Instance;
+            if (stage == null || stage.State != StageController.StageState.Battle) return;
+
+            while (PendingTurnStarts.Count > 0 && PendingTurnStarts.Peek().RoundTurn < stage.RoundTurn)
+            {
+                PendingTurnStarts.Dequeue();
+            }
+
+            if (PendingTurnStarts.Count == 0) return;
+            var nextPkt = PendingTurnStarts.Peek();
+
+            // Wait until Client reaches the same round
+            if (stage.RoundTurn < nextPkt.RoundTurn) return;
+
+            // Safety catch-up: Host already started combat for this round, so if Client is still
+            // waiting in RoundStartPhase_UI or RoundStartPhase_System (unrolled dice), advance it immediately!
+            if (stage.Phase == StageController.StagePhase.RoundStartPhase_UI)
+            {
+                try
+                {
+                    IsApplyingRollSync = true;
+                    stage.SkipRoundStartUI();
+                }
+                catch { }
+                finally { IsApplyingRollSync = false; }
+                return;
+            }
+            if (stage.Phase == StageController.StagePhase.RoundStartPhase_System)
+            {
+                try
+                {
+                    IsApplyingRollSync = true;
+                    stage.StopSpeedDiceRoll();
+                }
+                catch { }
+                finally { IsApplyingRollSync = false; }
+                return;
+            }
+
+            if (stage.Phase != StageController.StagePhase.ApplyLibrarianCardPhase) return;
+
+            var pkt = PendingTurnStarts.Dequeue();
+
+            try
+            {
+                IsApplyingTurnStart = true;
+
+                // Apply authoritative librarian card assignments so both sides match 100%
+                try
+                {
+                    BattleCardSyncService.ApplyAuthoritativeTurnAssignments(pkt.Assignments);
+                }
+                catch (Exception assignEx)
+                {
+                    Debug.LogWarning($"[RuinaSimpleCoop] ApplyAuthoritativeTurnAssignments warning: {assignEx.Message}");
+                }
+
+                // Apply combat RNG seed right before combat phase starts
+                BattleRngAndSpeedService.ApplySeed(pkt.CombatSeed);
+
+                // Always pass auto: true on Client so vanilla's (!auto && !_bFirstInputEntered) guard
+                // never silently drops the turn start when Client didn't click/press anything this round!
+                stage.CompleteApplyingLibrarianCardPhase(true);
+                CoopSessionState.StatusMessage = $"Combat started (Round {pkt.RoundTurn}).";
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[RuinaSimpleCoop] TryApplyPendingTurnStartOnClient warning: {ex.Message}");
+            }
+            finally
+            {
+                IsApplyingTurnStart = false;
+            }
+        }
+
+        public static void HostTriggerStartTurnFromHud()
+        {
+            if (CoopSessionState.Role != CoopRole.Host) return;
+            if (!IsInCardSelectionPhase) return;
+
+            try
+            {
+                StageController.Instance?.CompleteApplyingLibrarianCardPhase(false);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[RuinaSimpleCoop] HostTriggerStartTurnFromHud warning: {ex.Message}");
+            }
+        }
+
+        public static void ResetAllBattleReadyFlags(bool broadcast)
+        {
+            for (int i = 0; i < CoopSessionState.Players.Count; i++)
+            {
+                CoopSessionState.Players[i].IsBattleReady = false;
+            }
+
+            if (broadcast && CoopSessionState.Role == CoopRole.Host)
+            {
+                CoopLobbyManager.HostBroadcastCurrentLobbyState(null);
+            }
+        }
+    }
+}
