@@ -44,7 +44,7 @@ namespace RuinaSimpleCoop.UI
                 WindowId,
                 _windowRect,
                 DrawWindowContents,
-                "Ruina Simple Co-op (F6) — v1.0.0-beta");
+                "Ruina Simple Co-op (F6) — v1.0.2-beta");
         }
 
         private void EnsureInputsInitialized()

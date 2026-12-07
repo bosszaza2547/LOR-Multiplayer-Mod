@@ -278,12 +278,6 @@ namespace RuinaSimpleCoop.Features.Loadout
             }
 
             var cardId = MakeLorId(req.CardPackageId, req.CardId);
-            if (InventoryModel.Instance != null && InventoryModel.Instance.GetCardCount(cardId) <= 0)
-            {
-                SendResult(connId, false, "No copies of this Combat Page remain in shared inventory (FCFS).");
-                HostBroadcastSnapshot(null, connId);
-                return;
-            }
 
             CardEquipState result;
             try
@@ -423,6 +417,21 @@ namespace RuinaSimpleCoop.Features.Loadout
                 for (int i = 0; i < sourceBooks.Count; i++)
                 {
                     targetBook.EquipGivePassiveBook(sourceBooks[i]);
+                }
+
+                if (req.ActivatedPassiveIds != null && req.ActivatedPassivePackageIds != null)
+                {
+                    var activatedList = new List<RuinaSimpleCoop.Config.LorIdDto>();
+                    int count = Math.Min(req.ActivatedPassiveIds.Count, req.ActivatedPassivePackageIds.Count);
+                    for (int i = 0; i < count; i++)
+                    {
+                        activatedList.Add(new RuinaSimpleCoop.Config.LorIdDto
+                        {
+                            Id = req.ActivatedPassiveIds[i],
+                            PackageId = req.ActivatedPassivePackageIds[i] ?? ""
+                        });
+                    }
+                    HostLobbyBackupService.ApplyPassiveFilterIfSpecified(targetBook, hasFilter: true, activatedList);
                 }
 
                 targetBook.ApplyPassiveSuccession();

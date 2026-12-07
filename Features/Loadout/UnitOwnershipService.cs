@@ -15,6 +15,8 @@ namespace RuinaSimpleCoop.Features.Loadout
     {
         private static readonly AccessTools.FieldRef<BookModel, UnitDataModel> BookOwnerRef =
             AccessTools.FieldRefAccess<BookModel, UnitDataModel>("owner");
+        private static readonly AccessTools.FieldRef<BookModel, UnitDataModel> BookBasicOwnerRef =
+            AccessTools.FieldRefAccess<BookModel, UnitDataModel>("basicBookOwner");
         private static readonly AccessTools.FieldRef<BookModel, int> BookInstanceIdRef =
             AccessTools.FieldRefAccess<BookModel, int>("instanceId");
         private static readonly AccessTools.FieldRef<UnitDataModel, string> UnitRawNameRef =
@@ -22,7 +24,8 @@ namespace RuinaSimpleCoop.Features.Loadout
 
         public static UnitDataModel GetBookOwner(BookModel book)
         {
-            return book != null ? BookOwnerRef(book) : null;
+            if (book == null) return null;
+            return BookOwnerRef(book) ?? (BookBasicOwnerRef != null ? BookBasicOwnerRef(book) : null);
         }
 
         public static int GetBookInstanceId(BookModel book)
@@ -155,9 +158,9 @@ namespace RuinaSimpleCoop.Features.Loadout
             }
 
             // 2. Check if book is currently attributed as a Passive source to another player's equipped Key Page
-            if (book.IsEquipedPassiveBook())
+            BookModel receiverBook = book.GetGiveBookModel();
+            if (receiverBook != null)
             {
-                BookModel receiverBook = book.GetGiveBookModel();
                 UnitDataModel receiverUnit = GetBookOwner(receiverBook);
                 if (receiverUnit != null)
                 {

@@ -75,7 +75,7 @@
     <MakeDir Directories="$(RuinaModsDir)\Assemblies" />
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(RuinaModsDir)\Assemblies" SkipUnchangedFiles="true" />
     <Copy SourceFiles="$(HarmonyDllPath)" DestinationFolder="$(RuinaModsDir)\Assemblies" SkipUnchangedFiles="true" Condition="Exists('$(HarmonyDllPath)')" />
-    <Copy SourceFiles="$(ProjectDir)StageModInfo.xml" DestinationFolder="$(RuinaModsDir)" SkipUnchangedFiles="true" />
+    <WriteLinesToFile File="$(RuinaModsDir)\StageModInfo.xml" Lines="$([System.IO.File]::ReadAllText('$(ProjectDir)StageModInfo.xml').Replace('&lt;Title&gt;Ruina Simple Co-op&lt;/Title&gt;', '&lt;Title&gt;Ruina Simple Co-op [LOCAL]&lt;/Title&gt;'))" Overwrite="true" Encoding="UTF-8" />
     <Copy SourceFiles="@(ModDataFiles)" DestinationFiles="@(ModDataFiles->'$(RuinaModsDir)\Data\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(ModStaticInfoFiles)" DestinationFiles="@(ModStaticInfoFiles->'$(RuinaModsDir)\StaticInfo\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
     <Copy SourceFiles="@(ModResourceFiles)" DestinationFiles="@(ModResourceFiles->'$(RuinaModsDir)\Resource\%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />

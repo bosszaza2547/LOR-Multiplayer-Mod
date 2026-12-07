@@ -157,7 +157,7 @@ namespace RuinaSimpleCoop.Features.Save
             }
         }
 
-        private static List<UnitProjectionDto> CaptureUnitProjections()
+        internal static List<UnitProjectionDto> CaptureUnitProjections()
         {
             var result = new List<UnitProjectionDto>();
             try
@@ -207,7 +207,7 @@ namespace RuinaSimpleCoop.Features.Save
             return result;
         }
 
-        private static void ApplyUnitProjections(List<UnitProjectionDto> projections)
+        internal static void ApplyUnitProjections(List<UnitProjectionDto> projections)
         {
             if (projections == null || projections.Count == 0 || LibraryModel.Instance == null) return;
 
@@ -260,7 +260,7 @@ namespace RuinaSimpleCoop.Features.Save
             }
         }
 
-        private static string SerializeSaveData(SaveData data)
+        internal static string SerializeSaveData(SaveData data)
         {
             if (data == null) return "";
 
@@ -278,7 +278,7 @@ namespace RuinaSimpleCoop.Features.Save
             }
         }
 
-        private static SaveData DeserializeSaveData(string gzipB64)
+        internal static SaveData DeserializeSaveData(string gzipB64)
         {
             if (string.IsNullOrEmpty(gzipB64)) return null;
 

@@ -5,6 +5,6 @@
 	"contentfolder"		"C:\\Users\\ASUS\\Desktop\\Mr Boss Works\\Library of Ruina Multiplayer Mod\\dist\\Workshop"
 	"previewfile"		"C:\\Users\\ASUS\\Desktop\\Mr Boss Works\\Library of Ruina Multiplayer Mod\\preview.png"
 	"visibility"		"1"
-	"title"		"Ruina Simple Co-op (v1.0.1-beta)"
-	"changenote"		"v1.0.1-beta: Fix Client selection snapping back to Patron on loadout edits; prevent Host updates from interrupting Client deck/customize screens; sync Client Appearance Projection & Workshop Skin IDs; fix Battle Symbol hide/show toggle for Host and Client."
+	"title"		"Ruina Simple Co-op (v1.0.2-beta)"
+	"changenote"		"v1.0.2-beta: Complete Single-Player & Co-op Loadout Persistence Overhaul — Full pre-lobby backup & crash-safe restore across all floors (Key Pages, Multi-Decks, Passives + toggles, Battle Symbols + hide/show, Projections, Titles, Dialogues, and non-custom Assistant looks); Host Slot #0 now persists its own Co-op profile separately from Single-Player; shared cosmetics across all floors + per-floor combat loadouts; dynamic slot remapping by PlayerId when join order or assistants change; fresh random native librarian looks with empty starting gear for new players/assistants; fix infinite basic cards (Evade/Light Attack/Light Defense/Focused Strikes) and Key Pages with attributed passives; fix Client pre-join backup timing, ownership lock on Basic Books, and network sync guard leak."
 }

@@ -82,6 +82,11 @@ namespace RuinaSimpleCoop.Core
                 else if (_networkSyncDepth > 0) _networkSyncDepth--;
             }
         }
+
+        public static void ResetNetworkSyncGuard()
+        {
+            _networkSyncDepth = 0;
+        }
         public static long SnapshotVersion { get; set; } = 0;
 
         public static List<LobbyPlayerState> Players { get; } = new List<LobbyPlayerState>();

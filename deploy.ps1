@@ -9,7 +9,8 @@ $asmDir = Join-Path $modDir "Assemblies"
 New-Item -ItemType Directory -Force -Path $asmDir | Out-Null
 Copy-Item -Force "$PSScriptRoot\bin\Release\RuinaSimpleCoop.dll" $asmDir
 Copy-Item -Force "$PSScriptRoot\bin\Release\0Harmony.dll" $asmDir
-Copy-Item -Force "$PSScriptRoot\StageModInfo.xml" $modDir
+$localModInfo = (Get-Content -Raw "$PSScriptRoot\StageModInfo.xml") -replace '<Title>Ruina Simple Co-op</Title>', '<Title>Ruina Simple Co-op [LOCAL]</Title>'
+Set-Content -Path (Join-Path $modDir "StageModInfo.xml") -Value $localModInfo -Encoding UTF8
 
 foreach ($folder in @("Data", "StaticInfo", "Resource")) {
     $srcFolder = Join-Path $PSScriptRoot $folder

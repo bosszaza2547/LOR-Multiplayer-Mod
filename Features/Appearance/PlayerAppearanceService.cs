@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using GameSave;
 using HarmonyLib;
+using LOR_XML;
 using RuinaSimpleCoop.Config;
 using RuinaSimpleCoop.Core;
 using RuinaSimpleCoop.Features.Lobby;
@@ -14,9 +15,9 @@ using UnityEngine;
 namespace RuinaSimpleCoop.Features.Appearance
 {
     /// <summary>
-    /// Saves and restores each player's Librarian appearance (hair, face, colors, height, name)
-    /// keyed by PlayerId in coop_profiles.json, applying it to their main unit across all opened
-    /// floors regardless of which slot (0..4) they occupy.
+    /// Captures, generates, syncs, and applies Librarian identity & cosmetics (hair, face, colors,
+    /// height, name, prefix/postfix titles, battle dialogues, Core Page Projection, and Workshop Skin)
+    /// across all opened floors keyed by PlayerId.
     /// </summary>
     public static class PlayerAppearanceService
     {
@@ -24,11 +25,26 @@ namespace RuinaSimpleCoop.Features.Appearance
             AccessTools.FieldRefAccess<UnitCustomizingData, bool>("_bUseCustomData");
         private static readonly AccessTools.FieldRef<UnitDataModel, string> UnitRawNameRef =
             AccessTools.FieldRefAccess<UnitDataModel, string>("_name");
+        private static readonly AccessTools.FieldRef<UnitDataModel, int> UnitNameIdRef =
+            AccessTools.FieldRefAccess<UnitDataModel, int>("_nameID");
+        private static readonly AccessTools.FieldRef<UnitDataModel, int> UnitPrefixIdRef =
+            AccessTools.FieldRefAccess<UnitDataModel, int>("prefixID");
+        private static readonly AccessTools.FieldRef<UnitDataModel, int> UnitPostfixIdRef =
+            AccessTools.FieldRefAccess<UnitDataModel, int>("postfixID");
+        private static readonly AccessTools.FieldRef<UnitDataModel, Gender> UnitGenderRef =
+            AccessTools.FieldRefAccess<UnitDataModel, Gender>("gender");
         private static readonly AccessTools.FieldRef<UnitDataModel, BookModel> UnitCustomBookItemRef =
             AccessTools.FieldRefAccess<UnitDataModel, BookModel>("_CustomBookItem");
 
-        // Client-side cache of synced appearances (by PlayerId for main slot, and by SlotIndex for assistants)
-        // so we can re-apply custom heads, Core Page Projections, and local Workshop Skins after snapshots.
+        private static readonly DialogType[] SyncedDialogTypes =
+        {
+            DialogType.START_BATTLE,
+            DialogType.BATTLE_VICTORY,
+            DialogType.DEATH,
+            DialogType.COLLEAGUE_DEATH,
+            DialogType.KILLS_OPPONENT
+        };
+
         private static readonly Dictionary<string, PlayerAppearanceDto> ClientAppearanceCache =
             new Dictionary<string, PlayerAppearanceDto>();
         private static readonly Dictionary<int, PlayerAppearanceDto> ClientSlotAppearanceCache =
@@ -79,9 +95,6 @@ namespace RuinaSimpleCoop.Features.Appearance
 
             if (nativeSpecialId == null || nativeSpecialId == LorId.None) return false;
 
-            // CRITICAL: In Library of Ruina, native Sephirah heads (Roland, Malkuth, etc.) require
-            // BOTH specialCustomID = defaultBookId AND _bUseCustomData = TRUE!
-            // Setting _bUseCustomData = false disables CustomizedAppearance and shows enemy Key Page heads!
             patron.customizeData.specialCustomID = nativeSpecialId;
             patron.customizeData.SetCustomData(true);
             if (UseCustomDataRef != null)
@@ -108,10 +121,6 @@ namespace RuinaSimpleCoop.Features.Appearance
             ClientSlotAppearanceCache.Clear();
         }
 
-        /// <summary>
-        /// Restores Patron Librarians (isSephirah == true, e.g. Roland/Malkuth/Yesod) back to
-        /// their original Sephirah head & name when closing/leaving a Co-op lobby.
-        /// </summary>
         public static void RestoreAllPatronDefaults()
         {
             try
@@ -153,7 +162,6 @@ namespace RuinaSimpleCoop.Features.Appearance
             data.SetCustomData(value);
             if (value)
             {
-                // Clear Sephirah special head override (e.g. Roland/Malkuth/Yesod) so custom hair/face/skin render!
                 data.specialCustomID = LorId.None;
             }
             if (UseCustomDataRef != null)
@@ -167,6 +175,117 @@ namespace RuinaSimpleCoop.Features.Appearance
             return data != null && UseCustomDataRef != null && UseCustomDataRef(data);
         }
 
+        private static readonly Color[] FallbackSkinPalette =
+        {
+            new Color(0.98f, 0.90f, 0.84f, 1f),
+            new Color(0.95f, 0.84f, 0.76f, 1f),
+            new Color(0.90f, 0.76f, 0.66f, 1f),
+            new Color(0.82f, 0.66f, 0.54f, 1f)
+        };
+
+        private static readonly Color[] FallbackHairPalette =
+        {
+            new Color(0.24f, 0.21f, 0.20f, 1f),
+            new Color(0.45f, 0.30f, 0.20f, 1f),
+            new Color(0.75f, 0.62f, 0.42f, 1f),
+            new Color(0.62f, 0.24f, 0.22f, 1f),
+            new Color(0.26f, 0.36f, 0.52f, 1f),
+            new Color(0.76f, 0.78f, 0.82f, 1f)
+        };
+
+        private static readonly Color[] FallbackEyePalette =
+        {
+            new Color(0.26f, 0.22f, 0.20f, 1f),
+            new Color(0.24f, 0.42f, 0.64f, 1f),
+            new Color(0.28f, 0.52f, 0.36f, 1f),
+            new Color(0.64f, 0.48f, 0.22f, 1f),
+            new Color(0.56f, 0.24f, 0.28f, 1f)
+        };
+
+        public static bool HasCorruptedBlackHeadColors(PlayerAppearanceDto dto)
+        {
+            if (dto == null) return false;
+            return (dto.SkinR + dto.SkinG + dto.SkinB) < 0.05f &&
+                   (dto.HairR + dto.HairG + dto.HairB) < 0.05f;
+        }
+
+        /// <summary>
+        /// Generates a brand-new native Librarian look (random hair, face, colors, title, dialogues)
+        /// with zero equipped projections/skins for a player or assistant with no saved profile yet.
+        /// Main units default to the player's own name; extra assistants receive a random native librarian name.
+        /// </summary>
+        public static PlayerAppearanceDto CreateFreshDefaultAppearance(string playerName, bool isExtraAssistant)
+        {
+            try
+            {
+                var tempUnit = new UnitDataModel(31, SephirahType.Keter, isSephirahChar: false);
+                var randCustom = new UnitCustomizingData(0, useCustomdata: true);
+                tempUnit.SetCustomizingData(randCustom);
+
+                var dto = CaptureFromUnit(tempUnit) ?? new PlayerAppearanceDto();
+                dto.HasCustomAppearance = true;
+                dto.UseCustomData = true;
+
+                // Guard against uninitialized black (0,0,0) colors when UnitCustomizingData doesn't populate RGB
+                if ((dto.SkinR + dto.SkinG + dto.SkinB) < 0.05f)
+                {
+                    var skin = FallbackSkinPalette[UnityEngine.Random.Range(0, FallbackSkinPalette.Length)];
+                    dto.SkinR = skin.r; dto.SkinG = skin.g; dto.SkinB = skin.b;
+                }
+                if ((dto.HairR + dto.HairG + dto.HairB) < 0.02f)
+                {
+                    var hair = FallbackHairPalette[UnityEngine.Random.Range(0, FallbackHairPalette.Length)];
+                    dto.HairR = hair.r; dto.HairG = hair.g; dto.HairB = hair.b;
+                }
+                if ((dto.EyeR + dto.EyeG + dto.EyeB) < 0.02f)
+                {
+                    var eye = FallbackEyePalette[UnityEngine.Random.Range(0, FallbackEyePalette.Length)];
+                    dto.EyeR = eye.r; dto.EyeG = eye.g; dto.EyeB = eye.b;
+                }
+                if (dto.Height < 140 || dto.Height > 210)
+                {
+                    dto.Height = UnityEngine.Random.Range(162, 180);
+                }
+
+                if (!isExtraAssistant && !string.IsNullOrWhiteSpace(playerName))
+                {
+                    dto.CustomName = StripOwnerTag(playerName);
+                }
+                else if (string.IsNullOrWhiteSpace(dto.CustomName))
+                {
+                    dto.CustomName = !string.IsNullOrWhiteSpace(tempUnit.name) ? tempUnit.name : "Librarian";
+                }
+
+                // Start completely unequipped (no Projection, no Workshop Skin)
+                dto.ProjectionSynced = true;
+                dto.HasCustomBook = false;
+                dto.CustomBookId = 0;
+                dto.CustomBookPackageId = "";
+                dto.WorkshopSkin = "";
+                return dto;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[RuinaSimpleCoop] CreateFreshDefaultAppearance fallback: {ex.Message}");
+                var skin = FallbackSkinPalette[0];
+                var hair = FallbackHairPalette[0];
+                var eye = FallbackEyePalette[0];
+                return new PlayerAppearanceDto
+                {
+                    HasCustomAppearance = true,
+                    UseCustomData = true,
+                    CustomName = !string.IsNullOrWhiteSpace(playerName) ? StripOwnerTag(playerName) : "Librarian",
+                    Height = 170,
+                    SkinR = skin.r, SkinG = skin.g, SkinB = skin.b,
+                    HairR = hair.r, HairG = hair.g, HairB = hair.b,
+                    EyeR = eye.r, EyeG = eye.g, EyeB = eye.b,
+                    ProjectionSynced = true,
+                    HasCustomBook = false,
+                    WorkshopSkin = ""
+                };
+            }
+        }
+
         public static PlayerAppearanceDto CaptureFromUnit(UnitDataModel unit)
         {
             if (unit == null) return null;
@@ -175,7 +294,7 @@ namespace RuinaSimpleCoop.Features.Appearance
             if (custom == null) return null;
 
             string rawCustomName = UnitRawNameRef != null ? UnitRawNameRef(unit) : null;
-            string cleanName = StripOwnerTag(!string.IsNullOrWhiteSpace(rawCustomName) ? rawCustomName : unit.name);
+            string cleanName = StripOwnerTag(!string.IsNullOrWhiteSpace(rawCustomName) ? rawCustomName : (unit.isSephirah ? "" : unit.name));
 
             bool hasCustomBook = false;
             int customBookId = 0;
@@ -192,10 +311,16 @@ namespace RuinaSimpleCoop.Features.Appearance
                 }
             }
 
-            return new PlayerAppearanceDto
+            var dto = new PlayerAppearanceDto
             {
                 HasCustomAppearance = true,
+                UseCustomData = GetUseCustomData(custom),
                 CustomName = cleanName,
+                HasTitleIds = true,
+                NameId = UnitNameIdRef != null ? UnitNameIdRef(unit) : 0,
+                PrefixId = UnitPrefixIdRef != null ? UnitPrefixIdRef(unit) : 0,
+                PostfixId = UnitPostfixIdRef != null ? UnitPostfixIdRef(unit) : 0,
+                UnitGender = UnitGenderRef != null ? (int)UnitGenderRef(unit) : (int)unit.appearanceType,
                 AppearanceType = (int)unit.appearanceType,
                 FrontHairId = custom.frontHairID,
                 BackHairId = custom.backHairID,
@@ -219,9 +344,63 @@ namespace RuinaSimpleCoop.Features.Appearance
                 CustomBookPackageId = customBookPkg,
                 WorkshopSkin = unit.workshopSkin ?? ""
             };
+
+            if (unit.battleDialogModel != null)
+            {
+                for (int i = 0; i < SyncedDialogTypes.Length; i++)
+                {
+                    var dt = SyncedDialogTypes[i];
+                    try
+                    {
+                        var dlgData = unit.battleDialogModel.GetDialogData(dt);
+                        if (dlgData == null) continue;
+                        if (!string.IsNullOrEmpty(dlgData.customText))
+                        {
+                            dto.Dialogues.Add(new DialogueEntryDto
+                            {
+                                DialogType = (int)dt,
+                                IsCustom = true,
+                                Text = dlgData.customText
+                            });
+                        }
+                        else if (dlgData.xmlData != null && !string.IsNullOrEmpty(dlgData.xmlData.dialogID))
+                        {
+                            dto.Dialogues.Add(new DialogueEntryDto
+                            {
+                                DialogType = (int)dt,
+                                IsCustom = false,
+                                XmlId = dlgData.xmlData.dialogID
+                            });
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            return dto;
         }
 
-        public static void ApplyToUnit(UnitDataModel unit, PlayerAppearanceDto dto)
+        public static void ApplyCustomizeFieldsOnly(UnitDataModel unit, PlayerAppearanceDto dto)
+        {
+            if (unit == null || dto == null) return;
+            var custom = unit.customizeData ?? new UnitCustomizingData();
+            custom.frontHairID = dto.FrontHairId;
+            custom.backHairID = dto.BackHairId;
+            custom.eyeID = dto.EyeId;
+            custom.browID = dto.BrowId;
+            custom.mouthID = dto.MouthId;
+            custom.headID = dto.HeadId;
+            custom.height = dto.Height;
+            custom.hairColor = new Color(dto.HairR, dto.HairG, dto.HairB, 1f);
+            custom.eyeColor = new Color(dto.EyeR, dto.EyeG, dto.EyeB, 1f);
+            custom.skinColor = new Color(dto.SkinR, dto.SkinG, dto.SkinB, 1f);
+            if (unit.customizeData == null)
+            {
+                unit.SetCustomizingData(custom);
+            }
+        }
+
+        public static void ApplyToUnit(UnitDataModel unit, PlayerAppearanceDto dto, bool applyProjection = true)
         {
             if (unit == null || dto == null || !dto.HasCustomAppearance) return;
 
@@ -229,27 +408,52 @@ namespace RuinaSimpleCoop.Features.Appearance
             {
                 BackupPatronSpecialId(unit);
                 var custom = unit.customizeData ?? new UnitCustomizingData();
+                ApplyCustomizeFieldsOnly(unit, dto);
                 SetUseCustomData(custom, true);
-                custom.frontHairID = dto.FrontHairId;
-                custom.backHairID = dto.BackHairId;
-                custom.eyeID = dto.EyeId;
-                custom.browID = dto.BrowId;
-                custom.mouthID = dto.MouthId;
-                custom.headID = dto.HeadId;
-                custom.height = dto.Height;
-                custom.hairColor = new Color(dto.HairR, dto.HairG, dto.HairB, 1f);
-                custom.eyeColor = new Color(dto.EyeR, dto.EyeG, dto.EyeB, 1f);
-                custom.skinColor = new Color(dto.SkinR, dto.SkinG, dto.SkinB, 1f);
+
+                if (dto.HasTitleIds)
+                {
+                    if (UnitNameIdRef != null && dto.NameId > 0) UnitNameIdRef(unit) = dto.NameId;
+                    if (UnitPrefixIdRef != null && dto.PrefixId > 0) UnitPrefixIdRef(unit) = dto.PrefixId;
+                    if (UnitPostfixIdRef != null && dto.PostfixId > 0) UnitPostfixIdRef(unit) = dto.PostfixId;
+                    if (UnitGenderRef != null) UnitGenderRef(unit) = (Gender)dto.UnitGender;
+                }
 
                 unit.appearanceType = (Gender)dto.AppearanceType;
                 unit.SetCustomizingData(custom);
 
                 if (!string.IsNullOrWhiteSpace(dto.CustomName))
                 {
-                    unit.SetCustomName(dto.CustomName);
+                    unit.SetCustomName(StripOwnerTag(dto.CustomName));
+                }
+                else if (UnitRawNameRef != null)
+                {
+                    UnitRawNameRef(unit) = "";
                 }
 
-                if (dto.ProjectionSynced)
+                if (dto.Dialogues != null && dto.Dialogues.Count > 0 && unit.battleDialogModel != null)
+                {
+                    for (int i = 0; i < dto.Dialogues.Count; i++)
+                    {
+                        var entry = dto.Dialogues[i];
+                        if (entry == null) continue;
+                        try
+                        {
+                            var dt = (DialogType)entry.DialogType;
+                            if (entry.IsCustom)
+                            {
+                                unit.battleDialogModel.SetDialogByCustom(dt, entry.Text ?? "");
+                            }
+                            else if (!string.IsNullOrEmpty(entry.XmlId))
+                            {
+                                unit.battleDialogModel.SetDialogById(dt, entry.XmlId);
+                            }
+                        }
+                        catch { }
+                    }
+                }
+
+                if (applyProjection && dto.ProjectionSynced)
                 {
                     ApplyProjectionFromDto(unit, dto);
                 }
@@ -260,7 +464,7 @@ namespace RuinaSimpleCoop.Features.Appearance
             }
         }
 
-        private static void ApplyProjectionFromDto(UnitDataModel unit, PlayerAppearanceDto dto)
+        public static void ApplyProjectionFromDto(UnitDataModel unit, PlayerAppearanceDto dto)
         {
             if (unit == null || dto == null) return;
 
@@ -285,7 +489,6 @@ namespace RuinaSimpleCoop.Features.Appearance
                 }
                 else if (UnitCustomBookItemRef != null)
                 {
-                    // Fallback gracefully to default outfit if modded projection book is missing locally
                     UnitCustomBookItemRef(unit) = null;
                 }
             }
@@ -301,7 +504,6 @@ namespace RuinaSimpleCoop.Features.Appearance
                 }
             }
 
-            // Apply Workshop Skin if installed on this machine; otherwise fall back safely without crashing
             if (!string.IsNullOrEmpty(dto.WorkshopSkin) &&
                 CustomizingResourceLoader.Instance != null &&
                 CustomizingResourceLoader.Instance.IsExistWorkshopSkinData(dto.WorkshopSkin))
@@ -314,10 +516,6 @@ namespace RuinaSimpleCoop.Features.Appearance
             }
         }
 
-        /// <summary>
-        /// Host-side: applies every lobby player's saved Appearance (by PlayerId)
-        /// to their main unit slot across all opened floors so it follows them across floors and slot changes.
-        /// </summary>
         public static void HostApplyAllSavedAppearances(ProfileStore profileStore)
         {
             if (CoopSessionState.Role != CoopRole.Host || profileStore == null) return;
@@ -328,28 +526,26 @@ namespace RuinaSimpleCoop.Features.Appearance
             for (int s = 0; s < CoopSessionState.Slots.Count; s++)
             {
                 var slot = CoopSessionState.Slots[s];
-                if (slot == null || slot.IsExtraAssistant) continue;
+                if (slot == null || string.IsNullOrEmpty(slot.OwnerPlayerId)) continue;
 
                 var profile = profileStore.Find(slot.OwnerPlayerId);
-                if (profile == null || profile.Appearance == null || !profile.Appearance.HasCustomAppearance)
-                {
-                    continue;
-                }
+                if (profile == null) continue;
+
+                int ord = PlayerLoadoutProfileService.ComputeAssistantOrdinal(s);
+                var unitDto = profileStore.GetOrCreateUnitLoadout(profile, slot.IsExtraAssistant, ord);
+                var appDto = unitDto?.Appearance ?? (!slot.IsExtraAssistant ? profile.Appearance : null);
+                if (appDto == null || !appDto.HasCustomAppearance) continue;
 
                 for (int f = 0; f < floors.Count; f++)
                 {
                     var rawUnits = FloorRosterService.GetRawUnitDataList(floors[f]);
                     if (rawUnits == null || slot.SlotIndex >= rawUnits.Count) continue;
 
-                    ApplyToUnit(rawUnits[slot.SlotIndex], profile.Appearance);
+                    ApplyToUnit(rawUnits[slot.SlotIndex], appDto, applyProjection: false);
                 }
             }
         }
 
-        /// <summary>
-        /// Host-side: broadcasts all lobby players' saved appearances to Clients so Clients
-        /// can apply Patron/Sephirah custom heads even after LibraryModel.LoadFromSaveData().
-        /// </summary>
         public static void HostBroadcastAllSavedAppearances(ProfileStore profileStore, string targetConnId = null)
         {
             if (CoopSessionState.Role != CoopRole.Host || profileStore == null) return;
@@ -363,17 +559,9 @@ namespace RuinaSimpleCoop.Features.Appearance
                 var profile = profileStore.Find(slot.OwnerPlayerId);
                 if (profile == null) continue;
 
-                PlayerAppearanceDto appDto = null;
-                if (!slot.IsExtraAssistant)
-                {
-                    appDto = profile.Appearance;
-                }
-                else
-                {
-                    int ord = PlayerLoadoutProfileService.ComputeAssistantOrdinal(s);
-                    var asstDto = profileStore.GetOrCreateUnitLoadout(profile, true, ord);
-                    appDto = asstDto?.Appearance;
-                }
+                int ord = PlayerLoadoutProfileService.ComputeAssistantOrdinal(s);
+                var unitDto = profileStore.GetOrCreateUnitLoadout(profile, slot.IsExtraAssistant, ord);
+                var appDto = unitDto?.Appearance ?? (!slot.IsExtraAssistant ? profile.Appearance : null);
 
                 if (appDto != null && appDto.HasCustomAppearance)
                 {
@@ -416,7 +604,6 @@ namespace RuinaSimpleCoop.Features.Appearance
                 }
             }
 
-            // Defer touching LibraryModel / UI if Client is actively inside Customize or Passive popup
             if (FloorRosterService.IsModalEditorOpen()) return;
 
             ClientApplyCachedAppearances();
@@ -438,13 +625,12 @@ namespace RuinaSimpleCoop.Features.Appearance
                 if (slot == null) continue;
 
                 PlayerAppearanceDto dto = null;
-                if (slot.IsExtraAssistant)
+                if (!ClientSlotAppearanceCache.TryGetValue(slot.SlotIndex, out dto) || dto == null)
                 {
-                    ClientSlotAppearanceCache.TryGetValue(slot.SlotIndex, out dto);
-                }
-                else if (!ClientAppearanceCache.TryGetValue(slot.OwnerPlayerId, out dto) || dto == null)
-                {
-                    ClientSlotAppearanceCache.TryGetValue(slot.SlotIndex, out dto);
+                    if (!slot.IsExtraAssistant)
+                    {
+                        ClientAppearanceCache.TryGetValue(slot.OwnerPlayerId, out dto);
+                    }
                 }
 
                 if (dto == null) continue;
@@ -459,9 +645,6 @@ namespace RuinaSimpleCoop.Features.Appearance
             }
         }
 
-        /// <summary>
-        /// Called when the local player clicks Save in UICustomizePopup.
-        /// </summary>
         public static void OnLocalCustomizeSaved(UnitDataModel unit)
         {
             if (CoopSessionState.Role == CoopRole.Offline || unit == null) return;
@@ -477,7 +660,6 @@ namespace RuinaSimpleCoop.Features.Appearance
             }
             else if (CoopSessionState.Role == CoopRole.Client)
             {
-                // Cache & propagate across all opened floors locally right away so Client's skin/projection never snaps back
                 ClientSlotAppearanceCache[slotIndex] = dto;
                 var slot = UnitOwnershipService.GetSlotByIndex(slotIndex);
                 if (slot == null || !slot.IsExtraAssistant)
@@ -519,7 +701,7 @@ namespace RuinaSimpleCoop.Features.Appearance
             CoopLobbyManager.HostSaveAndBroadcastAppearance(sender.PlayerId, pkt.SlotIndex, pkt.Appearance);
         }
 
-        private static string StripOwnerTag(string name)
+        public static string StripOwnerTag(string name)
         {
             if (string.IsNullOrWhiteSpace(name)) return "";
             string trimmed = name.Trim();

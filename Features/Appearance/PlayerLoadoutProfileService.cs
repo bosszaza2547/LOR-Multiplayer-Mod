@@ -14,27 +14,31 @@ using UnityEngine;
 namespace RuinaSimpleCoop.Features.Appearance
 {
     /// <summary>
-    /// Manages full per-player / per-assistant loadout profiles in coop_profiles.json
-    /// (Appearance, Battle Symbols, Appearance Projection, Key Page, Passives, Deck)
-    /// and handles Battle Symbol sync across Host & Clients.
+    /// Manages full per-player / per-assistant profiles in coop_profiles.json:
+    /// - Shared across all floors per unit: Appearance, Name, Title, Dialogues, Battle Symbols, Projection/Skin
+    /// - Saved independently per floor (Malkuth..Keter): Key Page, Passive Attribution (+ toggles), Multi-Deck Combat Pages
+    /// - Dynamically remaps slots whenever player join order or Extra Assistants change.
     /// </summary>
     public static class PlayerLoadoutProfileService
     {
+        private sealed class SlotBinding
+        {
+            public string PlayerId;
+            public string CleanPlayerName;
+            public bool IsExtraAssistant;
+            public int AssistantOrdinal;
+            public string Key => $"{PlayerId}:{(IsExtraAssistant ? $"asst_{AssistantOrdinal}" : "main")}";
+        }
+
         private static readonly AccessTools.FieldRef<UnitDataModel, BookModel> UnitCustomBookItemRef =
             AccessTools.FieldRefAccess<UnitDataModel, BookModel>("_CustomBookItem");
 
-        // Tracks which (PlayerId, IsExtraAssistant, AssistantOrdinal) have already been loaded
-        // into their current lobby slot during this session so we don't overwrite mid-session edits.
-        private static readonly HashSet<string> AppliedProfileKeysThisSession = new HashSet<string>();
+        // Tracks which (PlayerId, IsExtraAssistant, AssistantOrdinal) currently occupies each lobby SlotIndex (0..4)
+        private static readonly Dictionary<int, SlotBinding> ActiveSlotBindings = new Dictionary<int, SlotBinding>();
 
         public static void ResetSessionState()
         {
-            AppliedProfileKeysThisSession.Clear();
-        }
-
-        private static string MakeSlotProfileKey(string playerId, bool isExtraAssistant, int assistantOrdinal)
-        {
-            return $"{playerId}:{(isExtraAssistant ? $"asst_{assistantOrdinal}" : "main")}";
+            ActiveSlotBindings.Clear();
         }
 
         public static int ComputeAssistantOrdinal(int targetSlotIndex)
@@ -55,9 +59,198 @@ namespace RuinaSimpleCoop.Features.Appearance
             return ordinal;
         }
 
+        private static string ResolveCleanPlayerName(string playerId, string fallbackSlotLabel)
+        {
+            for (int i = 0; i < CoopSessionState.Players.Count; i++)
+            {
+                var p = CoopSessionState.Players[i];
+                if (p != null && p.PlayerId == playerId && !string.IsNullOrWhiteSpace(p.PlayerName))
+                {
+                    return p.PlayerName.Trim();
+                }
+            }
+            return string.IsNullOrWhiteSpace(fallbackSlotLabel) ? "Librarian" : fallbackSlotLabel.Trim();
+        }
+
         /// <summary>
-        /// Host-side: saves a unit's current loadout (Appearance, Battle Symbols, Projection,
-        /// Key Page, Passives, Deck) into coop_profiles.json for that slot's owner.
+        /// Synchronizes all active lobby slots (including Host Slot #0, remote Clients, and Extra Assistants).
+        /// If any slot changed ownership due to player join/leave or +Asst/-Asst, saves its previous owner's
+        /// state across all floors, clears the slot cleanly, and applies the new owner's profile across all floors.
+        /// </summary>
+        public static void HostSyncAllSlotProfiles(ProfileStore store)
+        {
+            if (CoopSessionState.Role != CoopRole.Host || store == null) return;
+
+            var floors = FloorRosterService.GetOpenedFloorsSafe();
+            if (floors == null || floors.Count == 0) return;
+
+            var desiredBySlot = new Dictionary<int, SlotBinding>();
+            for (int s = 0; s < CoopSessionState.Slots.Count; s++)
+            {
+                var slot = CoopSessionState.Slots[s];
+                if (slot == null || string.IsNullOrEmpty(slot.OwnerPlayerId)) continue;
+
+                desiredBySlot[slot.SlotIndex] = new SlotBinding
+                {
+                    PlayerId = slot.OwnerPlayerId,
+                    CleanPlayerName = ResolveCleanPlayerName(slot.OwnerPlayerId, slot.OwnerPlayerName),
+                    IsExtraAssistant = slot.IsExtraAssistant,
+                    AssistantOrdinal = ComputeAssistantOrdinal(s)
+                };
+            }
+
+            CoopSessionState.IsApplyingNetworkSync = true;
+            try
+            {
+                // Pass 1: Save & unequip any slot whose owner/role changed or was removed
+                var existingKeys = new List<int>(ActiveSlotBindings.Keys);
+                for (int i = 0; i < existingKeys.Count; i++)
+                {
+                    int slotIdx = existingKeys[i];
+                    var oldBinding = ActiveSlotBindings[slotIdx];
+                    if (desiredBySlot.TryGetValue(slotIdx, out var newBinding) && newBinding.Key == oldBinding.Key)
+                    {
+                        continue; // Still occupied by the exact same unit profile — keep live state intact
+                    }
+
+                    SaveAllFloorsForBinding(store, slotIdx, oldBinding, allowOverwriteWithBasicBook: true);
+                    ClearSlotAcrossAllFloors(floors, slotIdx);
+                    ActiveSlotBindings.Remove(slotIdx);
+                }
+
+                // Build floor application order with the currently active UI floor FIRST so limited (1-copy) Key Pages
+                // always prioritize the floor the player is currently viewing if a legacy conflict ever exists.
+                var orderedFloors = new List<LibraryFloorModel>(floors.Count);
+                SephirahType currentUiSep = global::UI.UIController.Instance != null
+                    ? global::UI.UIController.Instance.CurrentSephirah
+                    : SephirahType.None;
+                for (int f = 0; f < floors.Count; f++)
+                {
+                    if (floors[f] != null && floors[f].Sephirah == currentUiSep)
+                    {
+                        orderedFloors.Add(floors[f]);
+                    }
+                }
+                for (int f = 0; f < floors.Count; f++)
+                {
+                    if (floors[f] != null && floors[f].Sephirah != currentUiSep)
+                    {
+                        orderedFloors.Add(floors[f]);
+                    }
+                }
+
+                // Pass 2: Initialize new profiles (if first time) and apply to all newly bound / remapped slots
+                foreach (var kv in desiredBySlot)
+                {
+                    int slotIdx = kv.Key;
+                    var binding = kv.Value;
+                    if (ActiveSlotBindings.ContainsKey(slotIdx)) continue;
+
+                    // Ensure clean slate before applying profile to this slot across all floors
+                    ClearSlotAcrossAllFloors(floors, slotIdx);
+
+                    var profile = store.GetOrCreate(binding.PlayerId, binding.CleanPlayerName);
+                    var dto = store.GetOrCreateUnitLoadout(profile, binding.IsExtraAssistant, binding.AssistantOrdinal);
+                    EnsureUnitProfileInitialized(store, profile, dto, binding);
+
+                    // 1. Apply shared cosmetics (Appearance, Name, Title, Dialogues, Battle Symbols, Projection) across all floors
+                    for (int f = 0; f < orderedFloors.Count; f++)
+                    {
+                        var rawUnits = FloorRosterService.GetRawUnitDataList(orderedFloors[f]);
+                        if (rawUnits == null || slotIdx >= rawUnits.Count || rawUnits[slotIdx] == null) continue;
+                        ApplyCosmeticsToUnit(rawUnits[slotIdx], dto);
+                    }
+
+                    // 2. Apply per-floor Key Page + Passives + Multi-Deck across every opened floor (FCFS)
+                    for (int f = 0; f < orderedFloors.Count; f++)
+                    {
+                        var floor = orderedFloors[f];
+                        var rawUnits = FloorRosterService.GetRawUnitDataList(floor);
+                        if (rawUnits == null || slotIdx >= rawUnits.Count || rawUnits[slotIdx] == null) continue;
+
+                        var floorDto = dto.FindFloorLoadout(floor.Sephirah);
+                        if (floorDto != null && floorDto.HasKeyPage)
+                        {
+                            ApplyFloorCombatLoadoutFCFS(rawUnits[slotIdx], binding.PlayerId, binding.CleanPlayerName, floorDto);
+                            // Re-ensure projection stays intact after EquipBook
+                            ApplyProjectionOnlyToUnit(rawUnits[slotIdx], dto);
+                        }
+                    }
+
+                    ActiveSlotBindings[slotIdx] = binding;
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[RuinaSimpleCoop] HostSyncAllSlotProfiles warning: {ex.Message}");
+            }
+            finally
+            {
+                CoopSessionState.IsApplyingNetworkSync = false;
+            }
+        }
+
+        private static void EnsureUnitProfileInitialized(ProfileStore store, CoopPlayerProfile profile, UnitLoadoutProfileDto dto, SlotBinding binding)
+        {
+            if (dto == null) return;
+
+            bool dirty = false;
+            if (!dto.HasSavedLoadout && (dto.Appearance == null || !dto.Appearance.HasCustomAppearance))
+            {
+                // Brand-new player or assistant with zero saved history:
+                // Generate a random native librarian look and start completely unequipped (no KeyPage/BattleSymbol/Projection)
+                dto.Appearance = PlayerAppearanceService.CreateFreshDefaultAppearance(binding.CleanPlayerName, binding.IsExtraAssistant);
+                if (!binding.IsExtraAssistant && profile != null)
+                {
+                    profile.Appearance = dto.Appearance;
+                }
+                dto.BattleSymbols = new BattleSymbolStateDto { HasData = true };
+                dto.HasCustomBook = false;
+                dto.CustomBookId = 0;
+                dto.CustomBookPackageId = "";
+                dto.WorkshopSkin = "";
+                dto.FloorLoadouts.Clear();
+                dto.HasSavedLoadout = true;
+                dirty = true;
+            }
+            else if (dto.Appearance == null || !dto.Appearance.HasCustomAppearance || PlayerAppearanceService.HasCorruptedBlackHeadColors(dto.Appearance))
+            {
+                string keepName = dto.Appearance != null && !string.IsNullOrWhiteSpace(dto.Appearance.CustomName)
+                    ? dto.Appearance.CustomName
+                    : binding.CleanPlayerName;
+                dto.Appearance = PlayerAppearanceService.CreateFreshDefaultAppearance(keepName, binding.IsExtraAssistant);
+                dto.Appearance.HasCustomBook = dto.HasCustomBook;
+                dto.Appearance.CustomBookId = dto.CustomBookId;
+                dto.Appearance.CustomBookPackageId = dto.CustomBookPackageId ?? "";
+                dto.Appearance.WorkshopSkin = dto.WorkshopSkin ?? "";
+                dto.Appearance.ProjectionSynced = true;
+                if (!binding.IsExtraAssistant && profile != null)
+                {
+                    profile.Appearance = dto.Appearance;
+                }
+                dto.HasSavedLoadout = true;
+                dirty = true;
+            }
+
+            if (dirty)
+            {
+                store.Save();
+            }
+        }
+
+        private static void ClearSlotAcrossAllFloors(List<LibraryFloorModel> floors, int slotIndex)
+        {
+            if (floors == null || slotIndex < 0) return;
+            for (int f = 0; f < floors.Count; f++)
+            {
+                var rawUnits = FloorRosterService.GetRawUnitDataList(floors[f]);
+                if (rawUnits == null || slotIndex >= rawUnits.Count) continue;
+                HostLobbyBackupService.UnequipUnitCompletely(rawUnits[slotIndex]);
+            }
+        }
+
+        /// <summary>
+        /// Saves a unit's current shared cosmetics and its specific floor's combat loadout into coop_profiles.json.
         /// </summary>
         public static void HostSaveSlotToProfile(ProfileStore store, int slotIndex, UnitDataModel sourceUnit, bool allowOverwriteWithBasicBook = false)
         {
@@ -67,292 +260,336 @@ namespace RuinaSimpleCoop.Features.Appearance
             var slot = CoopSessionState.Slots[slotIndex];
             if (slot == null || string.IsNullOrEmpty(slot.OwnerPlayerId)) return;
 
-            try
+            var binding = new SlotBinding
             {
-                var profile = store.GetOrCreate(slot.OwnerPlayerId, slot.OwnerPlayerName);
-                int asstOrd = ComputeAssistantOrdinal(slotIndex);
-                var dto = store.GetOrCreateUnitLoadout(profile, slot.IsExtraAssistant, asstOrd);
+                PlayerId = slot.OwnerPlayerId,
+                CleanPlayerName = ResolveCleanPlayerName(slot.OwnerPlayerId, slot.OwnerPlayerName),
+                IsExtraAssistant = slot.IsExtraAssistant,
+                AssistantOrdinal = ComputeAssistantOrdinal(slotIndex)
+            };
 
-                dto.HasSavedLoadout = true;
-
-                // 1. Appearance: for Host's own slots, capture directly from unit; for remote Clients,
-                //    preserve the Appearance DTO synced via AppearanceSyncRequest so missing Workshop skins on Host aren't wiped!
-                bool isHostOwnedSlot = slot.OwnerPlayerId == CoopSessionState.LocalPlayerId;
-                if (isHostOwnedSlot && PlayerAppearanceService.HasPlayerCustomLook(sourceUnit))
-                {
-                    var appDto = PlayerAppearanceService.CaptureFromUnit(sourceUnit);
-                    if (appDto != null)
-                    {
-                        dto.Appearance = appDto;
-                        if (!slot.IsExtraAssistant)
-                        {
-                            profile.Appearance = appDto;
-                        }
-                    }
-                }
-
-                // 2. Battle Symbols (merge newly unlocked gifts so unlocks are never lost)
-                var capturedGifts = HostLobbyBackupService.CaptureBattleSymbols(sourceUnit);
-                if (capturedGifts.HasData)
-                {
-                    if (dto.BattleSymbols == null) dto.BattleSymbols = new BattleSymbolStateDto();
-                    dto.BattleSymbols.HasData = true;
-                    var mergedUnlocked = new HashSet<int>(dto.BattleSymbols.UnlockedGiftIds ?? new List<int>());
-                    for (int i = 0; i < capturedGifts.UnlockedGiftIds.Count; i++)
-                    {
-                        mergedUnlocked.Add(capturedGifts.UnlockedGiftIds[i]);
-                    }
-                    dto.BattleSymbols.UnlockedGiftIds = new List<int>(mergedUnlocked);
-                    dto.BattleSymbols.EquippedGiftIds = capturedGifts.EquippedGiftIds;
-                    dto.BattleSymbols.HiddenGiftIds = capturedGifts.HiddenGiftIds;
-                }
-
-                // 3. Appearance Projection & Workshop Skin
-                if (isHostOwnedSlot || dto.Appearance == null || !dto.Appearance.ProjectionSynced)
-                {
-                    var customBook = sourceUnit.GetCustomBookItemData();
-                    if (customBook != null && customBook.GetBookClassInfoId() != null && customBook.GetBookClassInfoId() != LorId.None)
-                    {
-                        var cid = customBook.GetBookClassInfoId();
-                        dto.HasCustomBook = true;
-                        dto.CustomBookId = cid.id;
-                        dto.CustomBookPackageId = cid.packageId ?? "";
-                    }
-                    else
-                    {
-                        dto.HasCustomBook = false;
-                        dto.CustomBookId = 0;
-                        dto.CustomBookPackageId = "";
-                    }
-                    dto.WorkshopSkin = sourceUnit.workshopSkin ?? "";
-                }
-                else
-                {
-                    dto.HasCustomBook = dto.Appearance.HasCustomBook;
-                    dto.CustomBookId = dto.Appearance.CustomBookId;
-                    dto.CustomBookPackageId = dto.Appearance.CustomBookPackageId ?? "";
-                    dto.WorkshopSkin = dto.Appearance.WorkshopSkin ?? "";
-                }
-
-                // 4. Key Page + Passives + Deck
-                var book = sourceUnit.bookItem;
-                if (book != null && !book.IsBasicBook())
-                {
-                    var bid = book.GetBookClassInfoId();
-                    dto.HasKeyPage = true;
-                    dto.KeyPageId = bid != null ? bid.id : 0;
-                    dto.KeyPagePackageId = bid != null ? (bid.packageId ?? "") : "";
-
-                    dto.PassiveBookIds = new List<LorIdDto>();
-                    var pBooks = book.GetEquipedBookList(origin: false);
-                    if (pBooks != null)
-                    {
-                        for (int i = 0; i < pBooks.Count; i++)
-                        {
-                            var pbid = pBooks[i]?.GetBookClassInfoId();
-                            if (pbid != null && pbid != LorId.None)
-                            {
-                                dto.PassiveBookIds.Add(new LorIdDto { Id = pbid.id, PackageId = pbid.packageId ?? "" });
-                            }
-                        }
-                    }
-
-                    dto.DeckCards = new List<LorIdDto>();
-                    var cards = book.GetCardListFromCurrentDeck();
-                    if (cards != null)
-                    {
-                        for (int i = 0; i < cards.Count; i++)
-                        {
-                            if (cards[i] != null && cards[i].id != null)
-                            {
-                                dto.DeckCards.Add(new LorIdDto { Id = cards[i].id.id, PackageId = cards[i].id.packageId ?? "" });
-                            }
-                        }
-                    }
-                }
-                else if (allowOverwriteWithBasicBook)
-                {
-                    dto.HasKeyPage = false;
-                    dto.KeyPageId = 0;
-                    dto.KeyPagePackageId = "";
-                    dto.PassiveBookIds.Clear();
-                    dto.DeckCards.Clear();
-                }
-
-                profile.LastSeenUtc = DateTime.UtcNow.ToString("o");
-                store.Save();
-            }
-            catch (Exception ex)
+            SephirahType unitFloor = sourceUnit.OwnerSephirah;
+            if (unitFloor == SephirahType.None)
             {
-                Debug.LogWarning($"[RuinaSimpleCoop] HostSaveSlotToProfile warning: {ex.Message}");
+                UnitOwnershipService.TryLocateUnit(sourceUnit, out unitFloor, out _);
             }
+
+            SaveUnitOnFloorForBinding(store, binding, unitFloor, sourceUnit, saveCosmetics: true, allowOverwriteWithBasicBook: allowOverwriteWithBasicBook);
+            store.Save();
         }
 
-        /// <summary>
-        /// Host-side: applies saved profiles to any newly occupied non-Host slots (Clients and Assistants)
-        /// that haven't been loaded yet in this session. Respects FCFS for Key Pages, Passives, and Deck.
-        /// </summary>
-        public static void HostApplyPendingSlotProfiles(ProfileStore store)
+        private static void SaveAllFloorsForBinding(ProfileStore store, int slotIndex, SlotBinding binding, bool allowOverwriteWithBasicBook)
         {
-            if (CoopSessionState.Role != CoopRole.Host || store == null) return;
-
+            if (store == null || binding == null || string.IsNullOrEmpty(binding.PlayerId)) return;
             var floors = FloorRosterService.GetOpenedFloorsSafe();
             if (floors == null || floors.Count == 0) return;
 
-            SephirahType primaryFloor = global::UI.UIController.Instance != null &&
-                                        global::UI.UIController.Instance.CurrentSephirah != SephirahType.None
+            SephirahType activeFloor = global::UI.UIController.Instance != null &&
+                                       global::UI.UIController.Instance.CurrentSephirah != SephirahType.None
                 ? global::UI.UIController.Instance.CurrentSephirah
                 : floors[0].Sephirah;
 
-            bool prevSync = CoopSessionState.IsApplyingNetworkSync;
+            bool savedCosmetics = false;
+            for (int f = 0; f < floors.Count; f++)
+            {
+                var floor = floors[f];
+                var rawUnits = FloorRosterService.GetRawUnitDataList(floor);
+                if (rawUnits == null || slotIndex < 0 || slotIndex >= rawUnits.Count || rawUnits[slotIndex] == null) continue;
+
+                bool isCosmeticSource = !savedCosmetics && (floor.Sephirah == activeFloor || f == floors.Count - 1);
+                SaveUnitOnFloorForBinding(store, binding, floor.Sephirah, rawUnits[slotIndex], isCosmeticSource, allowOverwriteWithBasicBook);
+                if (isCosmeticSource) savedCosmetics = true;
+            }
+
+            store.Save();
+        }
+
+        private static void SaveUnitOnFloorForBinding(
+            ProfileStore store,
+            SlotBinding binding,
+            SephirahType floor,
+            UnitDataModel sourceUnit,
+            bool saveCosmetics,
+            bool allowOverwriteWithBasicBook)
+        {
+            if (store == null || binding == null || sourceUnit == null) return;
+
             try
             {
-                CoopSessionState.IsApplyingNetworkSync = true;
+                var profile = store.GetOrCreate(binding.PlayerId, binding.CleanPlayerName);
+                var dto = store.GetOrCreateUnitLoadout(profile, binding.IsExtraAssistant, binding.AssistantOrdinal);
+                dto.HasSavedLoadout = true;
 
-                for (int s = 0; s < CoopSessionState.Slots.Count; s++)
+                bool isHostOwnedSlot = binding.PlayerId == CoopSessionState.LocalPlayerId;
+
+                if (saveCosmetics)
                 {
-                    var slot = CoopSessionState.Slots[s];
-                    if (slot == null || string.IsNullOrEmpty(slot.OwnerPlayerId)) continue;
-                    // Slot #0 is Host's own main unit (already set up by Host before opening lobby)
-                    if (slot.SlotIndex == 0 && !slot.IsExtraAssistant) continue;
-
-                    int asstOrd = ComputeAssistantOrdinal(s);
-                    string key = MakeSlotProfileKey(slot.OwnerPlayerId, slot.IsExtraAssistant, asstOrd);
-                    if (AppliedProfileKeysThisSession.Contains(key)) continue;
-
-                    AppliedProfileKeysThisSession.Add(key);
-
-                    var profile = store.Find(slot.OwnerPlayerId);
-                    if (profile == null) continue;
-
-                    var dto = store.GetOrCreateUnitLoadout(profile, slot.IsExtraAssistant, asstOrd);
-                    if (dto == null || (!dto.HasSavedLoadout && dto.Appearance == null)) continue;
-
-                    // 1. Apply cosmetics (Appearance, Battle Symbols, Projection) across all opened floors
-                    for (int f = 0; f < floors.Count; f++)
+                    // 1. Appearance: capture directly for Host-owned units; for remote Clients, preserve synced DTO
+                    //    so Workshop Skins missing on Host are never wiped.
+                    if (isHostOwnedSlot && PlayerAppearanceService.HasPlayerCustomLook(sourceUnit))
                     {
-                        var rawUnits = FloorRosterService.GetRawUnitDataList(floors[f]);
-                        if (rawUnits == null || slot.SlotIndex >= rawUnits.Count) continue;
-
-                        var unit = rawUnits[slot.SlotIndex];
-                        if (unit == null) continue;
-
-                        ApplyCosmeticsToUnit(unit, dto);
+                        var appDto = PlayerAppearanceService.CaptureFromUnit(sourceUnit);
+                        if (appDto != null)
+                        {
+                            dto.Appearance = appDto;
+                            if (!binding.IsExtraAssistant)
+                            {
+                                profile.Appearance = appDto;
+                            }
+                        }
                     }
 
-                    // 2. Apply Key Page + Passives + Deck on the primary floor (FCFS)
-                    if (dto.HasKeyPage)
+                    // 2. Battle Symbols (shared across all floors for this unit)
+                    var capturedGifts = HostLobbyBackupService.CaptureBattleSymbols(sourceUnit);
+                    if (capturedGifts.HasData)
                     {
-                        var primaryUnit = UnitOwnershipService.GetUnitBySlot(primaryFloor, slot.SlotIndex);
-                        if (primaryUnit != null)
+                        if (dto.BattleSymbols == null) dto.BattleSymbols = new BattleSymbolStateDto();
+                        dto.BattleSymbols.HasData = true;
+                        dto.BattleSymbols.EquippedGiftIds = capturedGifts.EquippedGiftIds;
+                        dto.BattleSymbols.HiddenGiftIds = capturedGifts.HiddenGiftIds;
+                        // Only persist equipped gift IDs in UnlockedGiftIds so cross-floor sharing unlocks just what the player wears
+                        var unlockedWorn = new HashSet<int>(dto.BattleSymbols.UnlockedGiftIds ?? new List<int>());
+                        for (int i = 0; i < capturedGifts.EquippedGiftIds.Count; i++)
                         {
-                            ApplyCombatLoadoutFCFS(primaryUnit, slot.OwnerPlayerId, slot.OwnerPlayerName, dto);
+                            unlockedWorn.Add(capturedGifts.EquippedGiftIds[i]);
+                        }
+                        dto.BattleSymbols.UnlockedGiftIds = new List<int>(unlockedWorn);
+                    }
+
+                    // 3. Appearance Projection & Workshop Skin (shared across all floors)
+                    if (isHostOwnedSlot || dto.Appearance == null || !dto.Appearance.ProjectionSynced)
+                    {
+                        var customBook = sourceUnit.GetCustomBookItemData();
+                        if (customBook != null && customBook.GetBookClassInfoId() != null && customBook.GetBookClassInfoId() != LorId.None)
+                        {
+                            var cid = customBook.GetBookClassInfoId();
+                            dto.HasCustomBook = true;
+                            dto.CustomBookId = cid.id;
+                            dto.CustomBookPackageId = cid.packageId ?? "";
+                        }
+                        else
+                        {
+                            dto.HasCustomBook = false;
+                            dto.CustomBookId = 0;
+                            dto.CustomBookPackageId = "";
+                        }
+                        dto.WorkshopSkin = sourceUnit.workshopSkin ?? "";
+
+                        if (dto.Appearance != null)
+                        {
+                            dto.Appearance.ProjectionSynced = true;
+                            dto.Appearance.HasCustomBook = dto.HasCustomBook;
+                            dto.Appearance.CustomBookId = dto.CustomBookId;
+                            dto.Appearance.CustomBookPackageId = dto.CustomBookPackageId;
+                            dto.Appearance.WorkshopSkin = dto.WorkshopSkin;
+                        }
+                    }
+                    else
+                    {
+                        dto.HasCustomBook = dto.Appearance.HasCustomBook;
+                        dto.CustomBookId = dto.Appearance.CustomBookId;
+                        dto.CustomBookPackageId = dto.Appearance.CustomBookPackageId ?? "";
+                        dto.WorkshopSkin = dto.Appearance.WorkshopSkin ?? "";
+                    }
+                }
+
+                // 4. Per-Floor Key Page + Passives (+ Activated Filter) + Multi-Deck
+                if (floor != SephirahType.None)
+                {
+                    var book = sourceUnit.bookItem;
+                    bool isBlackSilence = book != null && ReferenceEquals(book, sourceUnit.blackSilenceBook);
+                    if (book != null && (!book.IsBasicBook() || isBlackSilence))
+                    {
+                        var floorDto = dto.GetOrCreateFloorLoadout(floor);
+                        var bid = book.GetBookClassInfoId();
+                        floorDto.HasKeyPage = true;
+                        floorDto.IsNativeBlackSilenceBook = isBlackSilence;
+                        floorDto.KeyPageId = bid != null ? bid.id : 0;
+                        floorDto.KeyPagePackageId = bid != null ? (bid.packageId ?? "") : "";
+                        floorDto.CurrentDeckIndex = book.GetCurrentDeckIndex();
+
+                        floorDto.PassiveBookIds = new List<LorIdDto>();
+                        var pBooks = book.GetEquipedBookList(origin: false);
+                        if (pBooks != null)
+                        {
+                            for (int i = 0; i < pBooks.Count; i++)
+                            {
+                                var pbid = pBooks[i]?.GetBookClassInfoId();
+                                if (pbid != null && pbid != LorId.None)
+                                {
+                                    floorDto.PassiveBookIds.Add(new LorIdDto { Id = pbid.id, PackageId = pbid.packageId ?? "" });
+                                }
+                            }
+                        }
+
+                        floorDto.HasActivatedPassiveFilter = true;
+                        floorDto.ActivatedPassiveIds = HostLobbyBackupService.CaptureActivatedPassiveIds(book);
+
+                        floorDto.Decks = new List<DeckTabDto>();
+                        var decks = book.GetDeckAll_nocopy();
+                        if (decks != null)
+                        {
+                            for (int d = 0; d < decks.Count; d++)
+                            {
+                                var cards = book.GetCardListByIndex(d);
+                                if (cards == null || cards.Count == 0) continue;
+                                var tab = new DeckTabDto { DeckIndex = d };
+                                for (int c = 0; c < cards.Count; c++)
+                                {
+                                    if (cards[c]?.id != null)
+                                    {
+                                        tab.Cards.Add(new LorIdDto { Id = cards[c].id.id, PackageId = cards[c].id.packageId ?? "" });
+                                    }
+                                }
+                                floorDto.Decks.Add(tab);
+                            }
+                        }
+                    }
+                    else if (allowOverwriteWithBasicBook)
+                    {
+                        var existingFloor = dto.FindFloorLoadout(floor);
+                        if (existingFloor != null)
+                        {
+                            existingFloor.HasKeyPage = false;
+                            existingFloor.IsNativeBlackSilenceBook = false;
+                            existingFloor.KeyPageId = 0;
+                            existingFloor.KeyPagePackageId = "";
+                            existingFloor.CurrentDeckIndex = 0;
+                            existingFloor.PassiveBookIds.Clear();
+                            existingFloor.HasActivatedPassiveFilter = false;
+                            existingFloor.ActivatedPassiveIds.Clear();
+                            existingFloor.Decks.Clear();
                         }
                     }
                 }
+
+                profile.LastSeenUtc = DateTime.UtcNow.ToString("o");
             }
             catch (Exception ex)
             {
-                Debug.LogWarning($"[RuinaSimpleCoop] HostApplyPendingSlotProfiles warning: {ex.Message}");
-            }
-            finally
-            {
-                CoopSessionState.IsApplyingNetworkSync = prevSync;
+                Debug.LogWarning($"[RuinaSimpleCoop] SaveUnitOnFloorForBinding warning: {ex.Message}");
             }
         }
 
         /// <summary>
-        /// Host-side: saves all slots owned by a departing player (or removed assistant) to coop_profiles.json,
-        /// then cleanly unequips their Key Pages, Passives, and Decks back into the shared inventory.
+        /// Saves all floors for slots owned by a departing player (or the last removed Extra Assistant),
+        /// then cleanly unequips their items back into the shared inventory.
         /// </summary>
-        public static void HostSaveAndReleasePlayerSlots(ProfileStore store, string playerId, bool onlyExtraAssistants = false)
+        public static void HostSaveAndReleasePlayerSlots(ProfileStore store, string playerId, bool onlyLastExtraAssistant = false)
         {
             if (CoopSessionState.Role != CoopRole.Host || string.IsNullOrEmpty(playerId)) return;
 
             var floors = FloorRosterService.GetOpenedFloorsSafe();
             if (floors == null || floors.Count == 0) return;
 
+            int targetSlotToRelease = -1;
+            if (onlyLastExtraAssistant)
+            {
+                for (int s = CoopSessionState.Slots.Count - 1; s >= 0; s--)
+                {
+                    var sl = CoopSessionState.Slots[s];
+                    if (sl != null && sl.OwnerPlayerId == playerId && sl.IsExtraAssistant)
+                    {
+                        targetSlotToRelease = sl.SlotIndex;
+                        break;
+                    }
+                }
+                if (targetSlotToRelease < 0) return;
+            }
+
             for (int s = 0; s < CoopSessionState.Slots.Count; s++)
             {
                 var slot = CoopSessionState.Slots[s];
                 if (slot == null || slot.OwnerPlayerId != playerId) continue;
-                if (onlyExtraAssistants && !slot.IsExtraAssistant) continue;
-                if (slot.SlotIndex == 0 && !slot.IsExtraAssistant) continue;
+                if (onlyLastExtraAssistant && slot.SlotIndex != targetSlotToRelease) continue;
 
-                int asstOrd = ComputeAssistantOrdinal(s);
-                string key = MakeSlotProfileKey(slot.OwnerPlayerId, slot.IsExtraAssistant, asstOrd);
-                AppliedProfileKeysThisSession.Remove(key);
-
-                // Find the floor where this slot currently holds a non-basic Key Page (or fall back to first floor)
-                UnitDataModel bestUnit = null;
-                for (int f = 0; f < floors.Count; f++)
-                {
-                    var rawUnits = FloorRosterService.GetRawUnitDataList(floors[f]);
-                    if (rawUnits == null || slot.SlotIndex >= rawUnits.Count) continue;
-                    var u = rawUnits[slot.SlotIndex];
-                    if (u == null) continue;
-                    if (bestUnit == null) bestUnit = u;
-                    if (u.bookItem != null && !u.bookItem.IsBasicBook())
+                var binding = ActiveSlotBindings.TryGetValue(slot.SlotIndex, out var active)
+                    ? active
+                    : new SlotBinding
                     {
-                        bestUnit = u;
-                        break;
-                    }
-                }
+                        PlayerId = slot.OwnerPlayerId,
+                        CleanPlayerName = ResolveCleanPlayerName(slot.OwnerPlayerId, slot.OwnerPlayerName),
+                        IsExtraAssistant = slot.IsExtraAssistant,
+                        AssistantOrdinal = ComputeAssistantOrdinal(s)
+                    };
 
-                if (bestUnit != null && store != null)
-                {
-                    HostSaveSlotToProfile(store, slot.SlotIndex, bestUnit, allowOverwriteWithBasicBook: false);
-                }
-
-                // Unequip across all opened floors so Key Pages, Passives, and Cards return cleanly to shared inventory
-                for (int f = 0; f < floors.Count; f++)
-                {
-                    var rawUnits = FloorRosterService.GetRawUnitDataList(floors[f]);
-                    if (rawUnits == null || slot.SlotIndex >= rawUnits.Count) continue;
-                    HostLobbyBackupService.UnequipUnitCompletely(rawUnits[slot.SlotIndex]);
-                }
+                SaveAllFloorsForBinding(store, slot.SlotIndex, binding, allowOverwriteWithBasicBook: true);
+                ClearSlotAcrossAllFloors(floors, slot.SlotIndex);
+                ActiveSlotBindings.Remove(slot.SlotIndex);
             }
         }
 
         /// <summary>
-        /// Host-side: saves all currently active non-Host slots before closing the lobby.
+        /// Saves ALL active lobby slots (including Host Slot #0 and all Assistants) across ALL opened floors before closing the lobby.
         /// </summary>
         public static void HostSaveAllActivePlayerProfiles(ProfileStore store)
         {
             if (CoopSessionState.Role != CoopRole.Host || store == null) return;
-
-            var floors = FloorRosterService.GetOpenedFloorsSafe();
-            if (floors == null || floors.Count == 0) return;
 
             for (int s = 0; s < CoopSessionState.Slots.Count; s++)
             {
                 var slot = CoopSessionState.Slots[s];
                 if (slot == null || string.IsNullOrEmpty(slot.OwnerPlayerId)) continue;
 
-                UnitDataModel bestUnit = null;
+                var binding = ActiveSlotBindings.TryGetValue(slot.SlotIndex, out var active)
+                    ? active
+                    : new SlotBinding
+                    {
+                        PlayerId = slot.OwnerPlayerId,
+                        CleanPlayerName = ResolveCleanPlayerName(slot.OwnerPlayerId, slot.OwnerPlayerName),
+                        IsExtraAssistant = slot.IsExtraAssistant,
+                        AssistantOrdinal = ComputeAssistantOrdinal(s)
+                    };
+
+                SaveAllFloorsForBinding(store, slot.SlotIndex, binding, allowOverwriteWithBasicBook: true);
+            }
+        }
+
+        public static void PropagateProjectionAcrossFloors(int slotIndex, UnitDataModel sourceUnit)
+        {
+            if (sourceUnit == null) return;
+            var customBook = sourceUnit.GetCustomBookItemData();
+            string wsSkin = sourceUnit.workshopSkin ?? "";
+            LorId cid = customBook != null ? customBook.GetBookClassInfoId() : null;
+
+            var floors = FloorRosterService.GetOpenedFloorsSafe();
+            CoopSessionState.IsApplyingNetworkSync = true;
+            try
+            {
                 for (int f = 0; f < floors.Count; f++)
                 {
                     var rawUnits = FloorRosterService.GetRawUnitDataList(floors[f]);
-                    if (rawUnits == null || slot.SlotIndex >= rawUnits.Count) continue;
-                    var u = rawUnits[slot.SlotIndex];
-                    if (u == null) continue;
-                    if (bestUnit == null) bestUnit = u;
-                    if (u.bookItem != null && !u.bookItem.IsBasicBook())
-                    {
-                        bestUnit = u;
-                        break;
-                    }
-                }
+                    if (rawUnits == null || slotIndex < 0 || slotIndex >= rawUnits.Count) continue;
+                    var target = rawUnits[slotIndex];
+                    if (target == null || ReferenceEquals(target, sourceUnit)) continue;
 
-                if (bestUnit != null)
-                {
-                    HostSaveSlotToProfile(store, slot.SlotIndex, bestUnit, allowOverwriteWithBasicBook: false);
+                    if (cid != null && cid != LorId.None && BookXmlList.Instance != null)
+                    {
+                        var xmlInfo = BookXmlList.Instance.GetData(cid);
+                        if (xmlInfo != null)
+                        {
+                            xmlInfo.canNotEquip = false;
+                            var copy = new BookModel(xmlInfo);
+                            if (UnitCustomBookItemRef != null) UnitCustomBookItemRef(target) = copy;
+                            else target.EquipCustomCoreBook(copy);
+                        }
+                    }
+                    else if (UnitCustomBookItemRef != null)
+                    {
+                        UnitCustomBookItemRef(target) = null;
+                    }
+
+                    target.workshopSkin = wsSkin;
                 }
+            }
+            finally
+            {
+                CoopSessionState.IsApplyingNetworkSync = false;
             }
         }
 
         // ------------------------------------------------------------------
-        // Battle Symbol Sync (Client <-> Host)
+        // Battle Symbol Sync (Client <-> Host, shared across all floors)
         // ------------------------------------------------------------------
 
         public static void OnLocalBattleSymbolChanged(UnitDataModel unit)
@@ -398,6 +635,7 @@ namespace RuinaSimpleCoop.Features.Appearance
             var state = new BattleSymbolStateDto
             {
                 HasData = true,
+                UnlockedGiftIds = req.EquippedGiftIds != null ? new List<int>(req.EquippedGiftIds) : new List<int>(),
                 EquippedGiftIds = req.EquippedGiftIds ?? new List<int>(),
                 HiddenGiftIds = req.HiddenGiftIds ?? new List<int>()
             };
@@ -411,23 +649,26 @@ namespace RuinaSimpleCoop.Features.Appearance
         private static void PropagateBattleSymbolsAcrossFloors(int slotIndex, BattleSymbolStateDto state, UnitDataModel skipAlreadyUpdatedUnit = null)
         {
             var floors = FloorRosterService.GetOpenedFloorsSafe();
-            bool unlock = state.UnlockedGiftIds != null && state.UnlockedGiftIds.Count > 0;
-            bool prevSync = CoopSessionState.IsApplyingNetworkSync;
+            CoopSessionState.IsApplyingNetworkSync = true;
             try
             {
-                CoopSessionState.IsApplyingNetworkSync = true;
                 for (int f = 0; f < floors.Count; f++)
                 {
                     var rawUnits = FloorRosterService.GetRawUnitDataList(floors[f]);
                     if (rawUnits == null || slotIndex < 0 || slotIndex >= rawUnits.Count) continue;
                     var targetUnit = rawUnits[slotIndex];
                     if (targetUnit == null || ReferenceEquals(targetUnit, skipAlreadyUpdatedUnit)) continue;
-                    HostLobbyBackupService.ApplyBattleSymbols(targetUnit, state, unlockFromDto: unlock);
+                    HostLobbyBackupService.ApplyBattleSymbols(
+                        targetUnit,
+                        state,
+                        unlockFromDto: true,
+                        refreshRenderer: true,
+                        trackTempCoopUnlocks: true);
                 }
             }
             finally
             {
-                CoopSessionState.IsApplyingNetworkSync = prevSync;
+                CoopSessionState.IsApplyingNetworkSync = false;
             }
         }
 
@@ -435,17 +676,40 @@ namespace RuinaSimpleCoop.Features.Appearance
         {
             if (dto.Appearance != null && dto.Appearance.HasCustomAppearance)
             {
-                PlayerAppearanceService.ApplyToUnit(unit, dto.Appearance);
+                PlayerAppearanceService.ApplyToUnit(unit, dto.Appearance, applyProjection: true);
             }
 
             if (dto.BattleSymbols != null && dto.BattleSymbols.HasData)
             {
-                HostLobbyBackupService.ApplyBattleSymbols(unit, dto.BattleSymbols, unlockFromDto: true);
+                HostLobbyBackupService.ApplyBattleSymbols(
+                    unit,
+                    dto.BattleSymbols,
+                    unlockFromDto: true,
+                    refreshRenderer: false,
+                    trackTempCoopUnlocks: true);
+            }
+            else if (unit.giftInventory != null)
+            {
+                try { unit.giftInventory.UnEquipAll(); } catch { }
             }
 
-            if (dto.HasCustomBook && BookXmlList.Instance != null)
+            ApplyProjectionOnlyToUnit(unit, dto);
+        }
+
+        private static void ApplyProjectionOnlyToUnit(UnitDataModel unit, UnitLoadoutProfileDto dto)
+        {
+            if (unit == null || dto == null) return;
+
+            bool hasBook = dto.HasCustomBook || (dto.Appearance != null && dto.Appearance.ProjectionSynced && dto.Appearance.HasCustomBook);
+            int bookId = dto.HasCustomBook ? dto.CustomBookId : (dto.Appearance != null ? dto.Appearance.CustomBookId : 0);
+            string bookPkg = dto.HasCustomBook ? dto.CustomBookPackageId : (dto.Appearance != null ? dto.Appearance.CustomBookPackageId : "");
+            string wsSkin = !string.IsNullOrEmpty(dto.WorkshopSkin)
+                ? dto.WorkshopSkin
+                : (dto.Appearance != null ? (dto.Appearance.WorkshopSkin ?? "") : "");
+
+            if (hasBook && BookXmlList.Instance != null)
             {
-                var xmlInfo = BookXmlList.Instance.GetData(HostLobbyBackupService.MakeLorId(dto.CustomBookPackageId, dto.CustomBookId));
+                var xmlInfo = BookXmlList.Instance.GetData(HostLobbyBackupService.MakeLorId(bookPkg, bookId));
                 if (xmlInfo != null)
                 {
                     xmlInfo.canNotEquip = false;
@@ -455,66 +719,112 @@ namespace RuinaSimpleCoop.Features.Appearance
                     else
                         unit.EquipCustomCoreBook(customBook);
                 }
+                else if (UnitCustomBookItemRef != null)
+                {
+                    UnitCustomBookItemRef(unit) = null;
+                }
+            }
+            else if (UnitCustomBookItemRef != null)
+            {
+                UnitCustomBookItemRef(unit) = null;
             }
 
-            if (!string.IsNullOrEmpty(dto.WorkshopSkin) &&
+            if (!string.IsNullOrEmpty(wsSkin) &&
                 CustomizingResourceLoader.Instance != null &&
-                CustomizingResourceLoader.Instance.IsExistWorkshopSkinData(dto.WorkshopSkin))
+                CustomizingResourceLoader.Instance.IsExistWorkshopSkinData(wsSkin))
             {
-                unit.workshopSkin = dto.WorkshopSkin;
+                unit.workshopSkin = wsSkin;
+            }
+            else
+            {
+                unit.workshopSkin = "";
             }
         }
 
-        private static void ApplyCombatLoadoutFCFS(UnitDataModel unit, string ownerPlayerId, string ownerName, UnitLoadoutProfileDto dto)
+        private static void ApplyFloorCombatLoadoutFCFS(UnitDataModel unit, string ownerPlayerId, string ownerName, FloorCombatLoadoutDto floorDto)
         {
-            if (BookInventoryModel.Instance == null) return;
+            if (unit == null || floorDto == null || !floorDto.HasKeyPage) return;
 
-            var targetClassId = HostLobbyBackupService.MakeLorId(dto.KeyPagePackageId, dto.KeyPageId);
-            BookModel chosenBook = FindFreeBookForPlayerFCFS(ownerPlayerId, targetClassId, excludeBook: null);
+            BookModel chosenBook = null;
+            if (floorDto.IsNativeBlackSilenceBook && unit.blackSilenceBook != null)
+            {
+                chosenBook = unit.blackSilenceBook;
+            }
+            else if (BookInventoryModel.Instance != null)
+            {
+                var targetClassId = HostLobbyBackupService.MakeLorId(floorDto.KeyPagePackageId, floorDto.KeyPageId);
+                chosenBook = FindFreeBookForPlayerFCFS(ownerPlayerId, targetClassId, excludeBook: null);
+            }
+
             if (chosenBook == null)
             {
-                // Key Page is already in use by Host or an earlier player (FCFS) — leave unit on Default Key Page
-                CoopSessionState.StatusMessage = $"{ownerName}'s saved Key Page is already in use (FCFS) — using Default.";
+                CoopSessionState.StatusMessage = $"{ownerName}'s saved Key Page on {unit.OwnerSephirah} is in use (FCFS) — using Default.";
                 return;
             }
 
+            if (chosenBook.ClassInfo != null) chosenBook.ClassInfo.canNotEquip = false;
             unit.EquipBook(chosenBook, false, false);
 
-            // Apply Passive Attribution (skip any passive source book currently in use by someone else)
-            if (dto.PassiveBookIds != null && dto.PassiveBookIds.Count > 0)
+            // Apply Passive Attribution + Activated Passive Filter
+            if (floorDto.PassiveBookIds != null && floorDto.PassiveBookIds.Count > 0)
             {
-                chosenBook.InitReservedDataForPassiveSuccession();
-                chosenBook.ReleaseAllEquipedPassiveBooks(origin: false);
-                var usedPassiveBooks = new HashSet<BookModel> { chosenBook };
-
-                for (int i = 0; i < dto.PassiveBookIds.Count; i++)
+                try
                 {
-                    var pDto = dto.PassiveBookIds[i];
-                    if (pDto == null) continue;
-                    var pClassId = HostLobbyBackupService.MakeLorId(pDto.PackageId, pDto.Id);
-                    var pBook = FindFreeBookForPlayerFCFS(ownerPlayerId, pClassId, excludeBook: chosenBook, alreadyPicked: usedPassiveBooks);
-                    if (pBook != null)
+                    chosenBook.InitReservedDataForPassiveSuccession();
+                    chosenBook.ReleaseAllEquipedPassiveBooks(origin: false);
+                    var usedPassiveBooks = new HashSet<BookModel> { chosenBook };
+
+                    for (int i = 0; i < floorDto.PassiveBookIds.Count; i++)
                     {
-                        chosenBook.EquipGivePassiveBook(pBook);
-                        usedPassiveBooks.Add(pBook);
+                        var pDto = floorDto.PassiveBookIds[i];
+                        if (pDto == null) continue;
+                        var pClassId = HostLobbyBackupService.MakeLorId(pDto.PackageId, pDto.Id);
+                        var pBook = FindFreeBookForPlayerFCFS(ownerPlayerId, pClassId, excludeBook: chosenBook, alreadyPicked: usedPassiveBooks);
+                        if (pBook != null)
+                        {
+                            chosenBook.EquipGivePassiveBook(pBook);
+                            usedPassiveBooks.Add(pBook);
+                        }
                     }
+
+                    HostLobbyBackupService.ApplyPassiveFilterIfSpecified(
+                        chosenBook,
+                        floorDto.HasActivatedPassiveFilter,
+                        floorDto.ActivatedPassiveIds);
+                    chosenBook.ApplyPassiveSuccession();
                 }
-                chosenBook.ApplyPassiveSuccession();
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[RuinaSimpleCoop] ApplyFloorCombatLoadoutFCFS passives warning: {ex.Message}");
+                }
             }
 
-            // Apply Deck Cards (FCFS: add as many copies as remain in InventoryModel)
-            if (dto.DeckCards != null && dto.DeckCards.Count > 0)
+            // Apply Multi-Deck Combat Pages (FCFS: add as many copies as remain in InventoryModel)
+            if (floorDto.Decks != null && floorDto.Decks.Count > 0)
             {
-                chosenBook.EmptyDeckToInventoryAll();
-                for (int i = 0; i < dto.DeckCards.Count; i++)
+                try
                 {
-                    var cDto = dto.DeckCards[i];
-                    if (cDto == null) continue;
-                    var cardId = HostLobbyBackupService.MakeLorId(cDto.PackageId, cDto.Id);
-                    if (InventoryModel.Instance == null || InventoryModel.Instance.GetCardCount(cardId) > 0)
+                    chosenBook.EmptyDeckToInventoryAll();
+                    for (int d = 0; d < floorDto.Decks.Count; d++)
                     {
-                        unit.AddCardFromInventory(cardId);
+                        var tab = floorDto.Decks[d];
+                        if (tab?.Cards == null) continue;
+                        chosenBook.ChangeDeck(tab.DeckIndex);
+                        for (int c = 0; c < tab.Cards.Count; c++)
+                        {
+                            var cDto = tab.Cards[c];
+                            if (cDto == null) continue;
+                            var cardId = HostLobbyBackupService.MakeLorId(cDto.PackageId, cDto.Id);
+                            // Let UnitDataModel.AddCardFromInventory handle both finite inventory counts (FCFS)
+                            // and infinite basic cards (Evade, Light Attack, Light Defense, Focused Strikes) whose GetCardCount() == 0!
+                            unit.AddCardFromInventory(cardId);
+                        }
                     }
+                    chosenBook.ChangeDeck(floorDto.CurrentDeckIndex);
+                }
+                catch (Exception ex)
+                {
+                    Debug.LogWarning($"[RuinaSimpleCoop] ApplyFloorCombatLoadoutFCFS deck warning: {ex.Message}");
                 }
             }
         }
@@ -526,17 +836,20 @@ namespace RuinaSimpleCoop.Features.Appearance
             HashSet<BookModel> alreadyPicked = null)
         {
             if (classId == null || BookInventoryModel.Instance == null) return null;
-            var freeBooks = BookInventoryModel.Instance.GetBookList_equipWithOutEquipedBook();
-            if (freeBooks == null) return null;
+            var allBooks = BookInventoryModel.Instance.GetBookListAll();
+            if (allBooks == null) return null;
 
-            for (int i = 0; i < freeBooks.Count; i++)
+            for (int i = 0; i < allBooks.Count; i++)
             {
-                var b = freeBooks[i];
+                var b = allBooks[i];
                 if (b == null || b.IsBasicBook() || ReferenceEquals(b, excludeBook)) continue;
                 if (alreadyPicked != null && alreadyPicked.Contains(b)) continue;
                 var bid = b.GetBookClassInfoId();
                 if (bid == null || bid != classId) continue;
                 if (b.owner != null) continue;
+                // Only skip if this book is currently attributed AS A PASSIVE SOURCE to another book (GetGiveBookModel != null).
+                // Do NOT use IsEquipedPassiveBook(), which is true when a Key Page itself has attributed passives on it (e.g. Mars' Page)!
+                if (b.GetGiveBookModel() != null) continue;
                 if (!UnitOwnershipService.CanPlayerUseBookFCFS(playerId, b, out _)) continue;
                 return b;
             }

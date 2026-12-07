@@ -1,6 +1,7 @@
 using RuinaSimpleCoop.Features.BattleSync;
 using RuinaSimpleCoop.Features.EmotionEgo;
 using RuinaSimpleCoop.Features.Lobby;
+using RuinaSimpleCoop.Features.Save;
 using RuinaSimpleCoop.Features.StageSync;
 using RuinaSimpleCoop.UI;
 using UnityEngine;
@@ -20,6 +21,7 @@ namespace RuinaSimpleCoop.Core
 
         private void Update()
         {
+            HostLobbyBackupService.TryRecoverCrashBackupIfPresent();
             CoopLobbyManager.Tick();
             StageSyncService.TickClient();
             BattleTurnSyncService.TickHost();

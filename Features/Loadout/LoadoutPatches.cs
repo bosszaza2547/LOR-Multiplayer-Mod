@@ -96,6 +96,7 @@ namespace RuinaSimpleCoop.Features.Loadout
 
             if (UnitOwnershipService.TryLocateUnit(__instance, out _, out int slotIdx))
             {
+                Appearance.PlayerLoadoutProfileService.PropagateProjectionAcrossFloors(slotIdx, __instance);
                 Lobby.CoopLobbyManager.HostSaveSlotProfile(slotIdx, __instance);
             }
             SharedInventoryService.HostBroadcastSnapshot("Host updated Appearance Projection.");
@@ -126,11 +127,15 @@ namespace RuinaSimpleCoop.Features.Loadout
 
         [HarmonyPostfix]
         [HarmonyPatch(nameof(UnitDataModel.AddCardFromInventory), new Type[] { typeof(LorId) })]
-        private static void AddCardFromInventory_Postfix(CardEquipState __result)
+        private static void AddCardFromInventory_Postfix(UnitDataModel __instance, CardEquipState __result)
         {
             if (__result != CardEquipState.Equippable) return;
             if (CoopSessionState.Role != CoopRole.Host || CoopSessionState.IsApplyingNetworkSync) return;
 
+            if (__instance != null && UnitOwnershipService.TryLocateUnit(__instance, out _, out int slotIdx))
+            {
+                Lobby.CoopLobbyManager.HostSaveSlotProfile(slotIdx, __instance);
+            }
             SharedInventoryService.HostBroadcastSnapshot("Host updated deck.");
         }
 
@@ -159,11 +164,15 @@ namespace RuinaSimpleCoop.Features.Loadout
 
         [HarmonyPostfix]
         [HarmonyPatch(nameof(UnitDataModel.MoveCardToInventory), new Type[] { typeof(LorId) })]
-        private static void MoveCardToInventory_Postfix(bool __result)
+        private static void MoveCardToInventory_Postfix(UnitDataModel __instance, bool __result)
         {
             if (!__result) return;
             if (CoopSessionState.Role != CoopRole.Host || CoopSessionState.IsApplyingNetworkSync) return;
 
+            if (__instance != null && UnitOwnershipService.TryLocateUnit(__instance, out _, out int slotIdx))
+            {
+                Lobby.CoopLobbyManager.HostSaveSlotProfile(slotIdx, __instance);
+            }
             SharedInventoryService.HostBroadcastSnapshot("Host returned a card to shared inventory.");
         }
 
@@ -190,10 +199,90 @@ namespace RuinaSimpleCoop.Features.Loadout
 
         [HarmonyPostfix]
         [HarmonyPatch(nameof(UnitDataModel.EmptyDeckToInventory))]
-        private static void EmptyDeckToInventory_Postfix()
+        private static void EmptyDeckToInventory_Postfix(UnitDataModel __instance)
         {
             if (CoopSessionState.Role != CoopRole.Host || CoopSessionState.IsApplyingNetworkSync) return;
+            if (__instance != null && UnitOwnershipService.TryLocateUnit(__instance, out _, out int slotIdx))
+            {
+                Lobby.CoopLobbyManager.HostSaveSlotProfile(slotIdx, __instance);
+            }
             SharedInventoryService.HostBroadcastSnapshot("Host emptied deck.");
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(nameof(UnitDataModel.EquipBookForUI), new Type[] { typeof(BookModel), typeof(bool), typeof(bool) })]
+        private static bool EquipBookForUI_Prefix(UnitDataModel __instance, BookModel newBook, bool isEnemySetting, ref bool __result)
+        {
+            if (isEnemySetting || !ShouldIntercept()) return true;
+
+            if (!UnitOwnershipService.CanLocalPlayerModifyUnit(__instance, out string ownerName))
+            {
+                CoopSessionState.StatusMessage = $"Read-only: This librarian belongs to {ownerName}.";
+                __result = false;
+                return false;
+            }
+
+            if (newBook != null && !UnitOwnershipService.CanPlayerUseBookFCFS(CoopSessionState.LocalPlayerId, newBook, out string heldBy))
+            {
+                CoopSessionState.StatusMessage = $"Locked (FCFS): '{newBook.Name}' is already equipped by {heldBy}.";
+                __result = false;
+                return false;
+            }
+
+            if (CoopSessionState.Role == CoopRole.Client)
+            {
+                SharedInventoryService.ClientSendEquipBook(__instance, newBook);
+                __result = false;
+                return false;
+            }
+
+            return true;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(nameof(UnitDataModel.AddCardInDeckFromInventory), new Type[] { typeof(LOR_DiceSystem.DiceCardXmlInfo) })]
+        private static bool AddCardInDeckFromInventory_Prefix(UnitDataModel __instance, LOR_DiceSystem.DiceCardXmlInfo card, ref CardEquipState __result)
+        {
+            if (!ShouldIntercept()) return true;
+
+            if (!UnitOwnershipService.CanLocalPlayerModifyUnit(__instance, out string ownerName))
+            {
+                CoopSessionState.StatusMessage = $"Read-only: This librarian belongs to {ownerName}.";
+                __result = CardEquipState.LackOfCards;
+                return false;
+            }
+
+            if (CoopSessionState.Role == CoopRole.Client && card != null && card.id != null)
+            {
+                SharedInventoryService.ClientSendAddCard(__instance, card.id);
+                __result = CardEquipState.LackOfCards;
+                return false;
+            }
+
+            return true;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(nameof(UnitDataModel.RemoveCardInDeck), new Type[] { typeof(LOR_DiceSystem.DiceCardXmlInfo) })]
+        private static bool RemoveCardInDeck_Prefix(UnitDataModel __instance, LOR_DiceSystem.DiceCardXmlInfo card, ref bool __result)
+        {
+            if (!ShouldIntercept()) return true;
+
+            if (!UnitOwnershipService.CanLocalPlayerModifyUnit(__instance, out string ownerName))
+            {
+                CoopSessionState.StatusMessage = $"Read-only: This librarian belongs to {ownerName}.";
+                __result = false;
+                return false;
+            }
+
+            if (CoopSessionState.Role == CoopRole.Client && card != null && card.id != null)
+            {
+                SharedInventoryService.ClientSendRemoveCard(__instance, card.id);
+                __result = false;
+                return false;
+            }
+
+            return true;
         }
 
         [HarmonyPrefix]
@@ -219,9 +308,13 @@ namespace RuinaSimpleCoop.Features.Loadout
 
         [HarmonyPostfix]
         [HarmonyPatch(nameof(UnitDataModel.EmptyDeckToInventoryAll))]
-        private static void EmptyDeckToInventoryAll_Postfix()
+        private static void EmptyDeckToInventoryAll_Postfix(UnitDataModel __instance)
         {
             if (CoopSessionState.Role != CoopRole.Host || CoopSessionState.IsApplyingNetworkSync) return;
+            if (__instance != null && UnitOwnershipService.TryLocateUnit(__instance, out _, out int slotIdx))
+            {
+                Lobby.CoopLobbyManager.HostSaveSlotProfile(slotIdx, __instance);
+            }
             SharedInventoryService.HostBroadcastSnapshot("Host emptied all decks.");
         }
     }
@@ -232,6 +325,127 @@ namespace RuinaSimpleCoop.Features.Loadout
         private static bool ShouldIntercept()
         {
             return CoopSessionState.Role != CoopRole.Offline && !CoopSessionState.IsApplyingNetworkSync;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(nameof(BookModel.AddCardFromInventoryToCurrentDeck), new Type[] { typeof(LorId) })]
+        private static bool Book_AddCardToCurrentDeck_Prefix(BookModel __instance, LorId cardId, ref CardEquipState __result)
+        {
+            if (!ShouldIntercept()) return true;
+            var ownerUnit = UnitOwnershipService.GetBookOwner(__instance);
+            if (ownerUnit == null) return true;
+
+            if (!UnitOwnershipService.CanLocalPlayerModifyUnit(ownerUnit, out string ownerName))
+            {
+                CoopSessionState.StatusMessage = $"Read-only: This librarian belongs to {ownerName}.";
+                __result = CardEquipState.LackOfCards;
+                return false;
+            }
+
+            if (CoopSessionState.Role == CoopRole.Client)
+            {
+                SharedInventoryService.ClientSendAddCard(ownerUnit, cardId);
+                __result = CardEquipState.LackOfCards;
+                return false;
+            }
+
+            return true;
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(nameof(BookModel.AddCardFromInventoryToCurrentDeck), new Type[] { typeof(LorId) })]
+        private static void Book_AddCardToCurrentDeck_Postfix(BookModel __instance, CardEquipState __result)
+        {
+            if (__result != CardEquipState.Equippable) return;
+            if (CoopSessionState.Role != CoopRole.Host || CoopSessionState.IsApplyingNetworkSync) return;
+            var ownerUnit = UnitOwnershipService.GetBookOwner(__instance);
+            if (ownerUnit != null && UnitOwnershipService.TryLocateUnit(ownerUnit, out _, out int slotIdx))
+            {
+                Lobby.CoopLobbyManager.HostSaveSlotProfile(slotIdx, ownerUnit);
+            }
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(nameof(BookModel.MoveCardFromCurrentDeckToInventory), new Type[] { typeof(LorId) })]
+        private static bool Book_MoveCardToInventory_Prefix(BookModel __instance, LorId cardId, ref bool __result)
+        {
+            if (!ShouldIntercept()) return true;
+            var ownerUnit = UnitOwnershipService.GetBookOwner(__instance);
+            if (ownerUnit == null) return true;
+
+            if (!UnitOwnershipService.CanLocalPlayerModifyUnit(ownerUnit, out string ownerName))
+            {
+                CoopSessionState.StatusMessage = $"Read-only: This librarian belongs to {ownerName}.";
+                __result = false;
+                return false;
+            }
+
+            if (CoopSessionState.Role == CoopRole.Client)
+            {
+                SharedInventoryService.ClientSendRemoveCard(ownerUnit, cardId);
+                __result = false;
+                return false;
+            }
+
+            return true;
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(nameof(BookModel.MoveCardFromCurrentDeckToInventory), new Type[] { typeof(LorId) })]
+        private static void Book_MoveCardToInventory_Postfix(BookModel __instance, bool __result)
+        {
+            if (!__result || CoopSessionState.Role != CoopRole.Host || CoopSessionState.IsApplyingNetworkSync) return;
+            var ownerUnit = UnitOwnershipService.GetBookOwner(__instance);
+            if (ownerUnit != null && UnitOwnershipService.TryLocateUnit(ownerUnit, out _, out int slotIdx))
+            {
+                Lobby.CoopLobbyManager.HostSaveSlotProfile(slotIdx, ownerUnit);
+            }
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(nameof(BookModel.EmptyDeckToInventory))]
+        private static bool Book_EmptyDeck_Prefix(BookModel __instance)
+        {
+            if (!ShouldIntercept()) return true;
+            var ownerUnit = UnitOwnershipService.GetBookOwner(__instance);
+            if (ownerUnit == null) return true;
+
+            if (!UnitOwnershipService.CanLocalPlayerModifyUnit(ownerUnit, out string ownerName))
+            {
+                CoopSessionState.StatusMessage = $"Read-only: This librarian belongs to {ownerName}.";
+                return false;
+            }
+
+            if (CoopSessionState.Role == CoopRole.Client)
+            {
+                SharedInventoryService.ClientSendEmptyDeck(ownerUnit, allDecks: false);
+                return false;
+            }
+
+            return true;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(nameof(BookModel.EmptyDeckToInventoryAll))]
+        private static bool Book_EmptyDeckAll_Prefix(BookModel __instance)
+        {
+            if (!ShouldIntercept()) return true;
+            var ownerUnit = UnitOwnershipService.GetBookOwner(__instance);
+            if (ownerUnit == null) return true;
+
+            if (!UnitOwnershipService.CanLocalPlayerModifyUnit(ownerUnit, out string ownerName))
+            {
+                CoopSessionState.StatusMessage = $"Read-only: This librarian belongs to {ownerName}.";
+                return false;
+            }
+
+            if (CoopSessionState.Role == CoopRole.Client)
+            {
+                SharedInventoryService.ClientSendEmptyDeck(ownerUnit, allDecks: true);
+                return false;
+            }
+
+            return true;
         }
 
         [HarmonyPrefix]

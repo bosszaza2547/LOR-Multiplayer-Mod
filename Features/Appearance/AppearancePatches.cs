@@ -232,6 +232,16 @@ namespace RuinaSimpleCoop.Features.Appearance
         // Battle Symbol (Gift) Ownership & Sync Patches
         // ------------------------------------------------------------------
 
+        [HarmonyPatch(typeof(GiftInventory), nameof(GiftInventory.AddGift), new System.Type[] { typeof(int) })]
+        [HarmonyPostfix]
+        public static void GiftInventory_AddGift_Postfix(GiftInventory __instance, int id, GiftModel __result)
+        {
+            if (__result != null && !CoopSessionState.IsApplyingNetworkSync)
+            {
+                Save.HostLobbyBackupService.NotifyLegitimateGiftEarned(__instance, id);
+            }
+        }
+
         [HarmonyPatch(typeof(GiftInventory), nameof(GiftInventory.Equip))]
         [HarmonyPrefix]
         public static bool GiftInventory_Equip_Prefix(GiftInventory __instance, ref bool __result)

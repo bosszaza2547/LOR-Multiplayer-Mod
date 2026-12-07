@@ -7,10 +7,25 @@ using UnityEngine;
 namespace RuinaSimpleCoop.Config
 {
     [Serializable]
+    public class DialogueEntryDto
+    {
+        public int DialogType; // (int)LOR_XML.DialogType
+        public bool IsCustom;
+        public string XmlId = "";
+        public string Text = "";
+    }
+
+    [Serializable]
     public class PlayerAppearanceDto
     {
         public bool HasCustomAppearance;
-        public string CustomName;
+        public bool UseCustomData = true;
+        public string CustomName = "";
+        public bool HasTitleIds;
+        public int NameId;
+        public int PrefixId;
+        public int PostfixId;
+        public int UnitGender;     // (int)Gender
         public int AppearanceType; // (int)Gender
         public int FrontHairId;
         public int BackHairId;
@@ -29,12 +44,15 @@ namespace RuinaSimpleCoop.Config
         public float SkinG = 1f;
         public float SkinB = 1f;
 
-        // Core Page Projection & Workshop Skin (synced alongside appearance)
+        // Core Page Projection & Workshop Skin (synced alongside appearance across all floors)
         public bool ProjectionSynced;
         public bool HasCustomBook;
         public int CustomBookId;
         public string CustomBookPackageId = "";
         public string WorkshopSkin = "";
+
+        // Battle Dialogues (START_BATTLE, BATTLE_VICTORY, DEATH, COLLEAGUE_DEATH, KILLS_OPPONENT)
+        public List<DialogueEntryDto> Dialogues = new List<DialogueEntryDto>();
     }
 
     [Serializable]
@@ -42,6 +60,28 @@ namespace RuinaSimpleCoop.Config
     {
         public int Id;
         public string PackageId = "";
+    }
+
+    [Serializable]
+    public class DeckTabDto
+    {
+        public int DeckIndex;
+        public List<LorIdDto> Cards = new List<LorIdDto>();
+    }
+
+    [Serializable]
+    public class FloorCombatLoadoutDto
+    {
+        public int Sephirah; // (int)SephirahType
+        public bool HasKeyPage;
+        public bool IsNativeBlackSilenceBook;
+        public int KeyPageId;
+        public string KeyPagePackageId = "";
+        public int CurrentDeckIndex;
+        public List<LorIdDto> PassiveBookIds = new List<LorIdDto>();
+        public bool HasActivatedPassiveFilter;
+        public List<LorIdDto> ActivatedPassiveIds = new List<LorIdDto>();
+        public List<DeckTabDto> Decks = new List<DeckTabDto>();
     }
 
     [Serializable]
@@ -60,18 +100,80 @@ namespace RuinaSimpleCoop.Config
         public PlayerAppearanceDto Appearance;
         public BattleSymbolStateDto BattleSymbols = new BattleSymbolStateDto();
 
-        // Appearance Projection (Custom Skin / Core Book skin)
+        // Appearance Projection (Custom Skin / Core Book skin — shared across all floors)
         public bool HasCustomBook;
         public int CustomBookId;
         public string CustomBookPackageId = "";
         public string WorkshopSkin = "";
 
-        // Key Page + Passive Attribution + Deck
+        // Per-floor Key Page + Passive Attribution + Multi-Deck Combat Pages
+        public List<FloorCombatLoadoutDto> FloorLoadouts = new List<FloorCombatLoadoutDto>();
+
+        // Legacy single-floor fields kept for automatic migration of older coop_profiles.json files
         public bool HasKeyPage;
         public int KeyPageId;
         public string KeyPagePackageId = "";
         public List<LorIdDto> PassiveBookIds = new List<LorIdDto>();
         public List<LorIdDto> DeckCards = new List<LorIdDto>();
+
+        public FloorCombatLoadoutDto FindFloorLoadout(SephirahType floor)
+        {
+            if (FloorLoadouts == null) return null;
+            int target = (int)floor;
+            for (int i = 0; i < FloorLoadouts.Count; i++)
+            {
+                if (FloorLoadouts[i] != null && FloorLoadouts[i].Sephirah == target)
+                {
+                    return FloorLoadouts[i];
+                }
+            }
+            return null;
+        }
+
+        public FloorCombatLoadoutDto GetOrCreateFloorLoadout(SephirahType floor)
+        {
+            if (FloorLoadouts == null) FloorLoadouts = new List<FloorCombatLoadoutDto>();
+            var existing = FindFloorLoadout(floor);
+            if (existing != null) return existing;
+
+            var created = new FloorCombatLoadoutDto { Sephirah = (int)floor };
+            FloorLoadouts.Add(created);
+            return created;
+        }
+
+        public void MigrateLegacySingleFloorIfNeeded(SephirahType fallbackFloor = SephirahType.Keter)
+        {
+            if (!HasKeyPage) return;
+            if (FloorLoadouts == null) FloorLoadouts = new List<FloorCombatLoadoutDto>();
+
+            if (FloorLoadouts.Count == 0)
+            {
+                var migrated = new FloorCombatLoadoutDto
+                {
+                    Sephirah = (int)fallbackFloor,
+                    HasKeyPage = true,
+                    KeyPageId = KeyPageId,
+                    KeyPagePackageId = KeyPagePackageId ?? "",
+                    CurrentDeckIndex = 0,
+                    PassiveBookIds = PassiveBookIds != null ? new List<LorIdDto>(PassiveBookIds) : new List<LorIdDto>()
+                };
+                if (DeckCards != null && DeckCards.Count > 0)
+                {
+                    migrated.Decks.Add(new DeckTabDto
+                    {
+                        DeckIndex = 0,
+                        Cards = new List<LorIdDto>(DeckCards)
+                    });
+                }
+                FloorLoadouts.Add(migrated);
+            }
+
+            HasKeyPage = false;
+            KeyPageId = 0;
+            KeyPagePackageId = "";
+            PassiveBookIds?.Clear();
+            DeckCards?.Clear();
+        }
     }
 
     [Serializable]
@@ -239,6 +341,7 @@ namespace RuinaSimpleCoop.Config
                 {
                     profile.MainLoadout.Appearance = profile.Appearance;
                 }
+                profile.MainLoadout.MigrateLegacySingleFloorIfNeeded();
                 return profile.MainLoadout;
             }
 
@@ -255,6 +358,7 @@ namespace RuinaSimpleCoop.Config
             {
                 profile.AssistantLoadouts[idx] = new UnitLoadoutProfileDto();
             }
+            profile.AssistantLoadouts[idx].MigrateLegacySingleFloorIfNeeded();
             return profile.AssistantLoadouts[idx];
         }
     }

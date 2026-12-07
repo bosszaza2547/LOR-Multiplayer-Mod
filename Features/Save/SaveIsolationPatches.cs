@@ -29,6 +29,7 @@ namespace RuinaSimpleCoop.Features.Save
         private static SaveData _backupLibrary;
         private static Dictionary<int, string> _backupPkgReverse;
         private static int _backupSaveIver = CurrentLorSaveVersion;
+        private static List<Network.Packets.UnitProjectionDto> _backupProjections;
         private static bool _hasBackup;
         private static float _suppressChapterCutsceneUntil;
 
@@ -201,6 +202,7 @@ namespace RuinaSimpleCoop.Features.Save
             try
             {
                 _backupLibrary = CaptureCleanLibrarySaveData(out _backupPkgReverse, out _backupSaveIver)?.Copy();
+                _backupProjections = HostSaveSnapshotService.CaptureUnitProjections();
                 _hasBackup = _backupLibrary != null;
                 CoopSessionState.IsClientSaveIsolated = true;
                 Debug.Log("[RuinaSimpleCoop] Save Isolation: Captured clean local in-memory save backup.");
@@ -227,6 +229,7 @@ namespace RuinaSimpleCoop.Features.Save
                 if (_backupLibrary != null)
                 {
                     LoadCleanLibrarySaveData(_backupLibrary, _backupPkgReverse, _backupSaveIver);
+                    HostSaveSnapshotService.ApplyUnitProjections(_backupProjections);
                 }
 
                 Debug.Log("[RuinaSimpleCoop] Save Isolation: Restored Client's original local state in memory.");
@@ -239,6 +242,7 @@ namespace RuinaSimpleCoop.Features.Save
             {
                 _backupLibrary = null;
                 _backupPkgReverse = null;
+                _backupProjections = null;
                 _hasBackup = false;
                 CoopSessionState.IsApplyingNetworkSync = false;
                 CoopSessionState.IsClientSaveIsolated = false;

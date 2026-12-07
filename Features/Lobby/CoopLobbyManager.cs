@@ -247,6 +247,7 @@ namespace RuinaSimpleCoop.Features.Lobby
             CoopSessionState.AssignedPlayerId = "";
             CoopSessionState.IsSpectatorMode = false;
             CoopSessionState.IsWaitingForBattleEnd = false;
+            CoopSessionState.ResetNetworkSyncGuard();
             BattleTurnSyncService.Reset();
             BattleRngAndSpeedService.Reset();
             PlayerAppearanceService.ClearClientCache();
@@ -260,8 +261,11 @@ namespace RuinaSimpleCoop.Features.Lobby
             }
             else if (wasHost)
             {
-                HostLobbyBackupService.RestoreHostPreLobbyState();
-                PlayerAppearanceService.RestoreAllPatronDefaults();
+                bool restored = HostLobbyBackupService.RestoreHostPreLobbyState();
+                if (!restored)
+                {
+                    PlayerAppearanceService.RestoreAllPatronDefaults();
+                }
             }
             UnitOwnershipService.ClearAllOwnerNameTags();
             FloorRosterService.RestoreNativeFloorUnitCounts();
@@ -341,7 +345,7 @@ namespace RuinaSimpleCoop.Features.Lobby
             else
             {
                 if (target.ExtraAssistants <= 0) return;
-                PlayerLoadoutProfileService.HostSaveAndReleasePlayerSlots(_profileStore, target.PlayerId, onlyExtraAssistants: true);
+                PlayerLoadoutProfileService.HostSaveAndReleasePlayerSlots(_profileStore, target.PlayerId, onlyLastExtraAssistant: true);
                 target.ExtraAssistants -= 1;
             }
 
@@ -586,8 +590,16 @@ namespace RuinaSimpleCoop.Features.Lobby
             {
                 if (duplicate.IsHost)
                 {
-                    // Same machine testing or ID collision: assign a unique session ID
-                    playerId = $"{playerId}_{connId}";
+                    // Same-machine testing or ID collision: derive a STABLE ID from playerName
+                    // so rejoining local test clients keep their saved coop_profiles.json profile across reconnects.
+                    string safeTag = SanitizeIdSegment(playerName);
+                    string candidate = $"{playerId}_local_{safeTag}";
+                    int suffix = 2;
+                    while (FindPlayerById(candidate) != null)
+                    {
+                        candidate = $"{playerId}_local_{safeTag}_{suffix++}";
+                    }
+                    playerId = candidate;
                 }
                 else if (inBattle)
                 {
@@ -805,6 +817,10 @@ namespace RuinaSimpleCoop.Features.Lobby
             {
                 case PacketType.JoinAccepted:
                 {
+                    // Capture Client's untouched single-player save BEFORE any LobbyState / AppearanceSyncBroadcast
+                    // or HostStateSnapshot modifies LibraryModel in memory!
+                    SaveIsolationPatches.EnsureLocalBackup();
+
                     var accepted = JsonUtility.FromJson<JoinAcceptedPacket>(packet.JsonPayload);
                     _clientJoinAccepted = true;
                     if (accepted != null)
@@ -922,6 +938,7 @@ namespace RuinaSimpleCoop.Features.Lobby
 
                 case PacketType.AppearanceSyncBroadcast:
                 {
+                    SaveIsolationPatches.EnsureLocalBackup();
                     var batch = PacketSerializer.Deserialize<AppearanceBatchSyncPacket>(packet.JsonPayload);
                     PlayerAppearanceService.ClientHandleAppearanceBatch(batch);
                     break;
@@ -1040,10 +1057,10 @@ namespace RuinaSimpleCoop.Features.Lobby
                 FloorRosterService.ApplyToAllOpenedFloors(CoopSessionState.GetDesiredUnitCount());
             }
 
-            PlayerLoadoutProfileService.HostApplyPendingSlotProfiles(_profileStore);
-            PlayerAppearanceService.HostApplyAllSavedAppearances(_profileStore);
+            PlayerLoadoutProfileService.HostSyncAllSlotProfiles(_profileStore);
             UnitOwnershipService.ApplyOwnerNameTags();
             BroadcastLobbyState(notice);
+            PlayerAppearanceService.HostBroadcastAllSavedAppearances(_profileStore);
         }
 
         public static void HostSaveSlotProfile(int slotIndex, UnitDataModel unit, bool allowOverwriteWithBasicBook = false)
@@ -1059,51 +1076,55 @@ namespace RuinaSimpleCoop.Features.Lobby
             var player = FindPlayerById(playerId);
             string playerName = player != null ? player.PlayerName : playerId;
 
-            // Only overwrite the player's saved profile appearance when editing their main unit slot
+            // Apply updated appearance + projection across all opened floors for both main units and assistants
             var slot = UnitOwnershipService.GetSlotByIndex(slotIndex);
             if (slot != null && !slot.IsExtraAssistant)
             {
                 _profileStore?.UpsertAppearance(playerId, playerName, appearance);
-                PlayerAppearanceService.HostApplyAllSavedAppearances(_profileStore);
             }
-            else if (slot != null)
+            else if (slot != null && _profileStore != null)
             {
-                // Extra assistant appearance: persist to assistant profile & apply across opened floors
-                if (_profileStore != null)
+                var profile = _profileStore.GetOrCreate(playerId, playerName);
+                int asstOrd = PlayerLoadoutProfileService.ComputeAssistantOrdinal(slotIndex);
+                var asstDto = _profileStore.GetOrCreateUnitLoadout(profile, true, asstOrd);
+                if (asstDto != null)
                 {
-                    var profile = _profileStore.GetOrCreate(playerId, playerName);
-                    int asstOrd = PlayerLoadoutProfileService.ComputeAssistantOrdinal(slotIndex);
-                    var asstDto = _profileStore.GetOrCreateUnitLoadout(profile, true, asstOrd);
-                    if (asstDto != null)
-                    {
-                        asstDto.HasSavedLoadout = true;
-                        asstDto.Appearance = appearance;
-                    }
-                    _profileStore.Save();
+                    asstDto.HasSavedLoadout = true;
+                    asstDto.Appearance = appearance;
                 }
+                _profileStore.Save();
+            }
 
-                var floors = FloorRosterService.GetOpenedFloorsSafe();
-                if (floors != null)
+            var floors = FloorRosterService.GetOpenedFloorsSafe();
+            if (floors != null)
+            {
+                for (int f = 0; f < floors.Count; f++)
                 {
-                    for (int f = 0; f < floors.Count; f++)
+                    var rawUnits = FloorRosterService.GetRawUnitDataList(floors[f]);
+                    if (rawUnits != null && slotIndex >= 0 && slotIndex < rawUnits.Count && rawUnits[slotIndex] != null)
                     {
-                        var rawUnits = FloorRosterService.GetRawUnitDataList(floors[f]);
-                        if (rawUnits != null && slotIndex >= 0 && slotIndex < rawUnits.Count)
-                        {
-                            PlayerAppearanceService.ApplyToUnit(rawUnits[slotIndex], appearance);
-                        }
+                        PlayerAppearanceService.ApplyToUnit(rawUnits[slotIndex], appearance, applyProjection: true);
                     }
                 }
             }
 
-            // Save full slot profile (including Appearance Projection & Workshop Skin) across floors
-            var floorsForSave = FloorRosterService.GetOpenedFloorsSafe();
-            if (floorsForSave != null && floorsForSave.Count > 0)
+            // Save full slot profile (including Appearance Projection & Workshop Skin) from the active floor
+            if (floors != null && floors.Count > 0)
             {
-                var firstUnits = FloorRosterService.GetRawUnitDataList(floorsForSave[0]);
-                if (firstUnits != null && slotIndex >= 0 && slotIndex < firstUnits.Count && firstUnits[slotIndex] != null)
+                SephirahType activeSep = global::UI.UIController.Instance != null &&
+                                         global::UI.UIController.Instance.CurrentSephirah != SephirahType.None
+                    ? global::UI.UIController.Instance.CurrentSephirah
+                    : floors[0].Sephirah;
+                var activeUnit = UnitOwnershipService.GetUnitBySlot(activeSep, slotIndex);
+                if (activeUnit == null)
                 {
-                    HostSaveSlotProfile(slotIndex, firstUnits[slotIndex]);
+                    var firstUnits = FloorRosterService.GetRawUnitDataList(floors[0]);
+                    if (firstUnits != null && slotIndex >= 0 && slotIndex < firstUnits.Count)
+                        activeUnit = firstUnits[slotIndex];
+                }
+                if (activeUnit != null)
+                {
+                    HostSaveSlotProfile(slotIndex, activeUnit);
                 }
             }
 
@@ -1264,6 +1285,22 @@ namespace RuinaSimpleCoop.Features.Lobby
                 }
             }
             return null;
+        }
+
+        private static string SanitizeIdSegment(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "guest";
+            var chars = new char[raw.Length];
+            int len = 0;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = char.ToLowerInvariant(raw[i]);
+                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+                {
+                    chars[len++] = c;
+                }
+            }
+            return len > 0 ? new string(chars, 0, len) : "guest";
         }
 
         private static LobbyPlayerState FindPlayerByConnectionId(string connId)
