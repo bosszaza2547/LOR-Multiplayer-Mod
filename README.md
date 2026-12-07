@@ -1,4 +1,4 @@
-# Ruina Simple Co-op (`v1.0.1-beta`)
+# Ruina Simple Co-op
 
 A lightweight, **Host-Authoritative PvE Co-op** multiplayer mod for **Library of Ruina** supporting **1–5 Librarians** over **Steam P2P** (Valve SDR Relay & Steam Friends Invite) or **TCP** (LAN / Radmin VPN / local testing).
 
