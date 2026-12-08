@@ -60,11 +60,11 @@ namespace RuinaSimpleCoop.Features.Loadout
             if (ReferenceEquals(__state, __instance.bookItem)) return;
 
             string bookName = newBook != null ? newBook.Name : "Default";
-            if (UnitOwnershipService.TryLocateUnit(__instance, out _, out int slotIdx))
+            if (UnitOwnershipService.TryLocateUnit(__instance, out SephirahType sep, out int slotIdx))
             {
                 Lobby.CoopLobbyManager.HostSaveSlotProfile(slotIdx, __instance, allowOverwriteWithBasicBook: newBook == null);
+                LoadoutDeltaService.HostBroadcastEquipBook(sep, slotIdx, newBook, $"Host equipped {bookName}.");
             }
-            SharedInventoryService.HostBroadcastSnapshot($"Host equipped {bookName}.");
         }
 
         [HarmonyPrefix]
@@ -98,8 +98,8 @@ namespace RuinaSimpleCoop.Features.Loadout
             {
                 Appearance.PlayerLoadoutProfileService.PropagateProjectionAcrossFloors(slotIdx, __instance);
                 Lobby.CoopLobbyManager.HostSaveSlotProfile(slotIdx, __instance);
+                LoadoutDeltaService.HostBroadcastProjection(slotIdx, __instance, "Host updated Appearance Projection.");
             }
-            SharedInventoryService.HostBroadcastSnapshot("Host updated Appearance Projection.");
         }
 
         [HarmonyPrefix]
@@ -127,16 +127,17 @@ namespace RuinaSimpleCoop.Features.Loadout
 
         [HarmonyPostfix]
         [HarmonyPatch(nameof(UnitDataModel.AddCardFromInventory), new Type[] { typeof(LorId) })]
-        private static void AddCardFromInventory_Postfix(UnitDataModel __instance, CardEquipState __result)
+        private static void AddCardFromInventory_Postfix(UnitDataModel __instance, LorId cardId, CardEquipState __result)
         {
             if (__result != CardEquipState.Equippable) return;
             if (CoopSessionState.Role != CoopRole.Host || CoopSessionState.IsApplyingNetworkSync) return;
 
-            if (__instance != null && UnitOwnershipService.TryLocateUnit(__instance, out _, out int slotIdx))
+            if (__instance != null && UnitOwnershipService.TryLocateUnit(__instance, out SephirahType sep, out int slotIdx))
             {
                 Lobby.CoopLobbyManager.HostSaveSlotProfile(slotIdx, __instance);
+                int deckIdx = __instance.bookItem != null ? __instance.bookItem.GetCurrentDeckIndex() : 0;
+                LoadoutDeltaService.HostBroadcastAddCard(sep, slotIdx, cardId, deckIdx, "Host updated deck.");
             }
-            SharedInventoryService.HostBroadcastSnapshot("Host updated deck.");
         }
 
         [HarmonyPrefix]
@@ -164,16 +165,17 @@ namespace RuinaSimpleCoop.Features.Loadout
 
         [HarmonyPostfix]
         [HarmonyPatch(nameof(UnitDataModel.MoveCardToInventory), new Type[] { typeof(LorId) })]
-        private static void MoveCardToInventory_Postfix(UnitDataModel __instance, bool __result)
+        private static void MoveCardToInventory_Postfix(UnitDataModel __instance, LorId cardId, bool __result)
         {
             if (!__result) return;
             if (CoopSessionState.Role != CoopRole.Host || CoopSessionState.IsApplyingNetworkSync) return;
 
-            if (__instance != null && UnitOwnershipService.TryLocateUnit(__instance, out _, out int slotIdx))
+            if (__instance != null && UnitOwnershipService.TryLocateUnit(__instance, out SephirahType sep, out int slotIdx))
             {
                 Lobby.CoopLobbyManager.HostSaveSlotProfile(slotIdx, __instance);
+                int deckIdx = __instance.bookItem != null ? __instance.bookItem.GetCurrentDeckIndex() : 0;
+                LoadoutDeltaService.HostBroadcastRemoveCard(sep, slotIdx, cardId, deckIdx, "Host returned a card to shared inventory.");
             }
-            SharedInventoryService.HostBroadcastSnapshot("Host returned a card to shared inventory.");
         }
 
         [HarmonyPrefix]
@@ -202,11 +204,11 @@ namespace RuinaSimpleCoop.Features.Loadout
         private static void EmptyDeckToInventory_Postfix(UnitDataModel __instance)
         {
             if (CoopSessionState.Role != CoopRole.Host || CoopSessionState.IsApplyingNetworkSync) return;
-            if (__instance != null && UnitOwnershipService.TryLocateUnit(__instance, out _, out int slotIdx))
+            if (__instance != null && UnitOwnershipService.TryLocateUnit(__instance, out SephirahType sep, out int slotIdx))
             {
                 Lobby.CoopLobbyManager.HostSaveSlotProfile(slotIdx, __instance);
+                LoadoutDeltaService.HostBroadcastEmptyDeck(sep, slotIdx, allDecks: false, "Host emptied deck.");
             }
-            SharedInventoryService.HostBroadcastSnapshot("Host emptied deck.");
         }
 
         [HarmonyPrefix]
@@ -311,11 +313,11 @@ namespace RuinaSimpleCoop.Features.Loadout
         private static void EmptyDeckToInventoryAll_Postfix(UnitDataModel __instance)
         {
             if (CoopSessionState.Role != CoopRole.Host || CoopSessionState.IsApplyingNetworkSync) return;
-            if (__instance != null && UnitOwnershipService.TryLocateUnit(__instance, out _, out int slotIdx))
+            if (__instance != null && UnitOwnershipService.TryLocateUnit(__instance, out SephirahType sep, out int slotIdx))
             {
                 Lobby.CoopLobbyManager.HostSaveSlotProfile(slotIdx, __instance);
+                LoadoutDeltaService.HostBroadcastEmptyDeck(sep, slotIdx, allDecks: true, "Host emptied all decks.");
             }
-            SharedInventoryService.HostBroadcastSnapshot("Host emptied all decks.");
         }
     }
 
@@ -500,11 +502,11 @@ namespace RuinaSimpleCoop.Features.Loadout
         {
             if (CoopSessionState.Role != CoopRole.Host || CoopSessionState.IsApplyingNetworkSync) return;
             var ownerUnit = UnitOwnershipService.GetBookOwner(__instance);
-            if (ownerUnit != null && UnitOwnershipService.TryLocateUnit(ownerUnit, out _, out int slotIdx))
+            if (ownerUnit != null && UnitOwnershipService.TryLocateUnit(ownerUnit, out SephirahType sep, out int slotIdx))
             {
                 Lobby.CoopLobbyManager.HostSaveSlotProfile(slotIdx, ownerUnit);
+                LoadoutDeltaService.HostBroadcastPassiveSync(sep, slotIdx, __instance, "Host updated Passive Attribution.");
             }
-            SharedInventoryService.HostBroadcastSnapshot("Host updated Passive Attribution.");
         }
     }
 }

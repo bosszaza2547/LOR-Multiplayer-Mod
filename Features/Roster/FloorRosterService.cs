@@ -187,7 +187,7 @@ namespace RuinaSimpleCoop.Features.Roster
         private static readonly AccessTools.FieldRef<global::UI.UIGiftInventory, int> GiftInvenPageRef =
             AccessTools.FieldRefAccess<global::UI.UIGiftInventory, int>("currentPageIdx");
 
-        public static void RefreshActiveRosterUi(bool reloadPortraits = true)
+        public static void RefreshActiveRosterUi(bool reloadPortraits = true, UnitDataModel singlePortraitUnit = null)
         {
             try
             {
@@ -234,11 +234,18 @@ namespace RuinaSimpleCoop.Features.Roster
                 var renderer = (reloadPortraits && !inBattle) ? global::UI.UICharacterRenderer.Instance : null;
                 if (renderer != null && renderer.isActiveAndEnabled && activeUnits != null)
                 {
-                    for (int i = 0; i < activeUnits.Count; i++)
+                    if (singlePortraitUnit != null)
                     {
-                        if (activeUnits[i] != null)
+                        renderer.ReloadCharacter(singlePortraitUnit);
+                    }
+                    else
+                    {
+                        for (int i = 0; i < activeUnits.Count; i++)
                         {
-                            renderer.ReloadCharacter(activeUnits[i]);
+                            if (activeUnits[i] != null)
+                            {
+                                renderer.ReloadCharacter(activeUnits[i]);
+                            }
                         }
                     }
                 }

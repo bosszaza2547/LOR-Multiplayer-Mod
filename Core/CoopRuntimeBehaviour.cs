@@ -39,6 +39,7 @@ namespace RuinaSimpleCoop.Core
 
         private void OnGUI()
         {
+            CoopReadyHudOverlay.Draw();
             BattleHudOverlay.Draw();
             CoopEmotionPickerOverlay.Draw();
             _overlayGui?.Draw();

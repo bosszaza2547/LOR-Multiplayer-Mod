@@ -256,8 +256,8 @@ namespace RuinaSimpleCoop.Features.Loadout
             CoopSessionState.StatusMessage = notice;
             CoopLobbyManager.HostSaveSlotProfile(req.SlotIndex, unit, allowOverwriteWithBasicBook: targetBook == null);
             UnitOwnershipService.ApplyOwnerNameTags();
-            FloorRosterService.RefreshActiveRosterUi();
-            HostBroadcastSnapshot(notice);
+            FloorRosterService.RefreshActiveRosterUi(reloadPortraits: true, singlePortraitUnit: unit);
+            LoadoutDeltaService.HostBroadcastEquipBook((SephirahType)req.Sephirah, req.SlotIndex, targetBook, notice);
         }
 
         public static void HostHandleAddCard(string connId, LobbyPlayerState sender, AddCardRequestPacket req)
@@ -302,8 +302,8 @@ namespace RuinaSimpleCoop.Features.Loadout
             }
 
             CoopLobbyManager.HostSaveSlotProfile(req.SlotIndex, unit);
-            FloorRosterService.RefreshActiveRosterUi();
-            HostBroadcastSnapshot($"{sender.PlayerName} updated their deck.");
+            FloorRosterService.RefreshActiveRosterUi(reloadPortraits: false);
+            LoadoutDeltaService.HostBroadcastAddCard((SephirahType)req.Sephirah, req.SlotIndex, cardId, req.DeckIndex, $"{sender.PlayerName} updated their deck.");
         }
 
         public static void HostHandleRemoveCard(string connId, LobbyPlayerState sender, RemoveCardRequestPacket req)
@@ -335,8 +335,8 @@ namespace RuinaSimpleCoop.Features.Loadout
             }
 
             CoopLobbyManager.HostSaveSlotProfile(req.SlotIndex, unit);
-            FloorRosterService.RefreshActiveRosterUi();
-            HostBroadcastSnapshot($"{sender.PlayerName} returned a card to shared inventory.");
+            FloorRosterService.RefreshActiveRosterUi(reloadPortraits: false);
+            LoadoutDeltaService.HostBroadcastRemoveCard((SephirahType)req.Sephirah, req.SlotIndex, cardId, req.DeckIndex, $"{sender.PlayerName} returned a card to shared inventory.");
         }
 
         public static void HostHandleEmptyDeck(string connId, LobbyPlayerState sender, EmptyDeckRequestPacket req)
@@ -366,8 +366,8 @@ namespace RuinaSimpleCoop.Features.Loadout
             }
 
             CoopLobbyManager.HostSaveSlotProfile(req.SlotIndex, unit);
-            FloorRosterService.RefreshActiveRosterUi();
-            HostBroadcastSnapshot($"{sender.PlayerName} emptied their deck.");
+            FloorRosterService.RefreshActiveRosterUi(reloadPortraits: false);
+            LoadoutDeltaService.HostBroadcastEmptyDeck((SephirahType)req.Sephirah, req.SlotIndex, req.AllDecks, $"{sender.PlayerName} emptied their deck.");
         }
 
         public static void HostHandlePassiveSync(string connId, LobbyPlayerState sender, PassiveSyncRequestPacket req)
@@ -446,8 +446,14 @@ namespace RuinaSimpleCoop.Features.Loadout
             }
 
             CoopLobbyManager.HostSaveSlotProfile(req.SlotIndex, unit);
-            FloorRosterService.RefreshActiveRosterUi();
-            HostBroadcastSnapshot($"{sender.PlayerName} updated Passive Attribution.");
+            FloorRosterService.RefreshActiveRosterUi(reloadPortraits: false);
+            LoadoutDeltaService.HostBroadcastPassiveSync((SephirahType)req.Sephirah, req.SlotIndex, unit.bookItem, $"{sender.PlayerName} updated Passive Attribution.");
+        }
+
+        public static void HostHandleFullSnapshotRequest(string connId)
+        {
+            if (CoopSessionState.Role != CoopRole.Host || string.IsNullOrEmpty(connId)) return;
+            HostBroadcastSnapshot(null, connId);
         }
 
         /// <summary>

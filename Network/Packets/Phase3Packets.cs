@@ -123,6 +123,7 @@ namespace RuinaSimpleCoop.Network.Packets
     [Serializable]
     public class StageStartBattleSyncPacket
     {
+        public int BattleSessionId;
         public int StageId;
         public string StagePackageId;
         public int Sephirah;
@@ -146,5 +147,39 @@ namespace RuinaSimpleCoop.Network.Packets
         public int SlotIndex;
         public List<int> EquippedGiftIds = new List<int>();
         public List<int> HiddenGiftIds = new List<int>();
+    }
+
+    public static class LoadoutDeltaAction
+    {
+        public const int EquipBook = 0;
+        public const int AddCard = 1;
+        public const int RemoveCard = 2;
+        public const int EmptyDeck = 3;
+        public const int PassiveSync = 4;
+        public const int BattleSymbolSync = 5;
+        public const int ProjectionSync = 6;
+    }
+
+    [Serializable]
+    public class LoadoutDeltaPacket
+    {
+        public int Action;
+        public int Sephirah;
+        public int SlotIndex;
+        public int BookInstanceId = -1;
+        public int CardId;
+        public string CardPackageId = "";
+        public int DeckIndex;
+        public bool AllDecks;
+        public List<int> EquippedPassiveBookInstanceIds = new List<int>();
+        public List<int> ActivatedPassiveIds = new List<int>();
+        public List<string> ActivatedPassivePackageIds = new List<string>();
+        public List<int> EquippedGiftIds = new List<int>();
+        public List<int> HiddenGiftIds = new List<int>();
+        public bool HasCustomBook;
+        public int CustomBookId;
+        public string CustomBookPackageId = "";
+        public string WorkshopSkin = "";
+        public string Notice = "";
     }
 }

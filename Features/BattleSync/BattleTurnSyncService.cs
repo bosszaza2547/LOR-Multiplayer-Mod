@@ -17,9 +17,15 @@ namespace RuinaSimpleCoop.Features.BattleSync
     {
         private static readonly Queue<BattleTurnStartSyncPacket> PendingTurnStarts = new Queue<BattleTurnStartSyncPacket>();
         private static readonly Queue<BattleRollDiceSyncPacket> PendingRollActions = new Queue<BattleRollDiceSyncPacket>();
+        private static readonly HashSet<string> HostReadyScenePlayers = new HashSet<string>();
         private static bool _isBattleSceneActive;
+        private static int _activeBattleSessionId;
+        private static float _hostSceneBarrierStartedAt;
+        private static bool _hostSceneBarrierForced;
         private static bool _pendingHostPostBattleRestore;
         private static float _hostPostBattleRestoreAt;
+
+        public const float HostSceneBarrierTimeoutSeconds = 15.0f;
 
         public static bool IsApplyingTurnStart { get; private set; }
         public static bool IsApplyingRollSync { get; private set; }
@@ -34,35 +40,100 @@ namespace RuinaSimpleCoop.Features.BattleSync
         {
             PendingTurnStarts.Clear();
             PendingRollActions.Clear();
+            HostReadyScenePlayers.Clear();
             _isBattleSceneActive = false;
+            _activeBattleSessionId = 0;
+            _hostSceneBarrierStartedAt = 0f;
+            _hostSceneBarrierForced = false;
             _pendingHostPostBattleRestore = false;
             BattleRoundStateSyncService.Reset();
             BattleCardSyncService.ClearPendingCardActions();
+            BattleDiceDeterminismService.Reset();
             PerPlayerEmotionService.Reset();
             IsApplyingTurnStart = false;
             IsApplyingRollSync = false;
             CoopSessionState.IsWaitingForBattleEnd = false;
+            StageSync.StageSyncService.ResetSessionIds();
         }
 
         public static void OnBattleStarted()
         {
-            // Do NOT clear PendingRollActions here — Host may have already rolled dice
-            // before Client finished loading into StartBattle!
+            // Do NOT clear PendingRollActions or PendingRoundSeeds here — Host may have already
+            // sent Act 2 packets while Client was still finishing Act 1's Victory screen!
             _isBattleSceneActive = true;
-            PendingTurnStarts.Clear();
+            _activeBattleSessionId = StageSync.StageSyncService.CurrentBattleSessionId;
+            _hostSceneBarrierStartedAt = Time.realtimeSinceStartup;
+            _hostSceneBarrierForced = false;
+            HostReadyScenePlayers.Clear();
+
+            // Discard only stale turn starts from older battle sessions
+            PruneTurnStarts(_activeBattleSessionId);
+            BattleDiceDeterminismService.Reset();
             PerPlayerEmotionService.OnBattleStarted();
-            ResetAllBattleReadyFlags(broadcast: false);
+
+            // Mode 1 -> Mode 2 transition: reset all Prep Ready (IsReady) AND Battle Ready (IsBattleReady) to false
+            ResetAllPrepAndBattleReadyFlags(broadcast: CoopSessionState.Role == CoopRole.Host);
 
             if (CoopSessionState.Role == CoopRole.Host)
             {
                 BattleRngAndSpeedService.HostGenerateAndBroadcastSeed(BattleSeedPhase.StartBattle, 0);
                 BattleRngAndSpeedService.HostBroadcastTimeLevel(BattleRngAndSpeedService.GetCurrentTimeLevel());
             }
+            else if (CoopSessionState.Role == CoopRole.Client)
+            {
+                var readyPkt = new BattleSceneReadyPacket
+                {
+                    PlayerId = CoopSessionState.LocalPlayerId,
+                    BattleSessionId = _activeBattleSessionId
+                };
+                CoopLobbyManager.ClientSend(PacketType.BattleSceneReady, JsonUtility.ToJson(readyPkt));
+            }
+        }
+
+        public static void HostHandleClientSceneReady(LobbyPlayerState sender, BattleSceneReadyPacket pkt)
+        {
+            if (CoopSessionState.Role != CoopRole.Host || sender == null || pkt == null) return;
+            if (pkt.BattleSessionId != _activeBattleSessionId && _activeBattleSessionId > 0) return;
+            HostReadyScenePlayers.Add(sender.PlayerId);
+        }
+
+        public static void HostForceStartBattleScene()
+        {
+            if (CoopSessionState.Role != CoopRole.Host) return;
+            _hostSceneBarrierForced = true;
+            CoopSessionState.StatusMessage = "Host forced battle round start.";
+        }
+
+        public static bool IsHostWaitingForClientScenes(out int readyCount, out int expectedCount)
+        {
+            readyCount = 0;
+            expectedCount = 0;
+            if (CoopSessionState.Role != CoopRole.Host || _hostSceneBarrierForced) return false;
+
+            for (int i = 0; i < CoopSessionState.Players.Count; i++)
+            {
+                var p = CoopSessionState.Players[i];
+                if (p == null || p.IsHost || p.IsDummy || !p.IsConnected || p.IsWaitingForBattleEnd) continue;
+                expectedCount++;
+                if (HostReadyScenePlayers.Contains(p.PlayerId))
+                {
+                    readyCount++;
+                }
+            }
+
+            if (expectedCount == 0 || readyCount >= expectedCount) return false;
+            if (Time.realtimeSinceStartup - _hostSceneBarrierStartedAt >= HostSceneBarrierTimeoutSeconds)
+            {
+                return false;
+            }
+            return true;
         }
 
         public static void OnRoundStarted(int roundTurn)
         {
-            while (PendingTurnStarts.Count > 0 && PendingTurnStarts.Peek().RoundTurn < roundTurn)
+            while (PendingTurnStarts.Count > 0 &&
+                   PendingTurnStarts.Peek().BattleSessionId == _activeBattleSessionId &&
+                   PendingTurnStarts.Peek().RoundTurn < roundTurn)
             {
                 PendingTurnStarts.Dequeue();
             }
@@ -71,11 +142,18 @@ namespace RuinaSimpleCoop.Features.BattleSync
 
         public static void OnBattleEnded()
         {
+            int endedSessionId = _activeBattleSessionId;
             _isBattleSceneActive = false;
-            PendingTurnStarts.Clear();
-            PendingRollActions.Clear();
-            BattleRngAndSpeedService.Reset();
-            BattleRoundStateSyncService.Reset();
+            HostReadyScenePlayers.Clear();
+            _hostSceneBarrierForced = false;
+
+            // Session-aware cleanup: ONLY drop queued packets from the ended battle (<= endedSessionId),
+            // NEVER wipe Act 2 / next-stage packets that arrived while Client was on the Victory screen!
+            PruneTurnStarts(endedSessionId + 1);
+            PruneRollActions(endedSessionId + 1);
+            BattleRngAndSpeedService.Reset(preserveAfterSessionId: endedSessionId);
+            BattleRoundStateSyncService.Reset(preserveAfterSessionId: endedSessionId);
+            BattleDiceDeterminismService.Reset();
             PerPlayerEmotionService.Reset();
             ResetAllBattleReadyFlags(broadcast: false);
 
@@ -89,6 +167,48 @@ namespace RuinaSimpleCoop.Features.BattleSync
             else if (CoopSessionState.Role == CoopRole.Client)
             {
                 CoopSessionState.IsWaitingForBattleEnd = false;
+            }
+        }
+
+        private static void PruneTurnStarts(int minSessionIdToKeep)
+        {
+            var kept = new List<BattleTurnStartSyncPacket>();
+            while (PendingTurnStarts.Count > 0)
+            {
+                var item = PendingTurnStarts.Dequeue();
+                if (item != null && item.BattleSessionId >= minSessionIdToKeep)
+                {
+                    kept.Add(item);
+                }
+            }
+            for (int i = 0; i < kept.Count; i++) PendingTurnStarts.Enqueue(kept[i]);
+        }
+
+        private static void PruneRollActions(int minSessionIdToKeep)
+        {
+            var kept = new List<BattleRollDiceSyncPacket>();
+            while (PendingRollActions.Count > 0)
+            {
+                var item = PendingRollActions.Dequeue();
+                if (item != null && item.BattleSessionId >= minSessionIdToKeep)
+                {
+                    kept.Add(item);
+                }
+            }
+            for (int i = 0; i < kept.Count; i++) PendingRollActions.Enqueue(kept[i]);
+        }
+
+        private static void ResetAllPrepAndBattleReadyFlags(bool broadcast)
+        {
+            for (int i = 0; i < CoopSessionState.Players.Count; i++)
+            {
+                CoopSessionState.Players[i].IsReady = false;
+                CoopSessionState.Players[i].IsBattleReady = false;
+            }
+
+            if (broadcast && CoopSessionState.Role == CoopRole.Host)
+            {
+                CoopLobbyManager.HostBroadcastCurrentLobbyState(null);
             }
         }
 
@@ -160,9 +280,14 @@ namespace RuinaSimpleCoop.Features.BattleSync
             int roundTurn = stage != null ? stage.RoundTurn : 0;
             int combatSeed = BattleRngAndSpeedService.GenerateSeed(roundTurn, BattleSeedPhase.CombatStart);
             BattleRngAndSpeedService.ApplySeed(combatSeed);
+            BattleDiceDeterminismService.OnCombatStarted(roundTurn, combatSeed);
+
+            // Reset everyone's Battle Ready to Not Ready (Red) as soon as Host starts the turn/dice roll
+            ResetAllBattleReadyFlags(broadcast: true);
 
             var pkt = new BattleTurnStartSyncPacket
             {
+                BattleSessionId = _activeBattleSessionId,
                 RoundTurn = roundTurn,
                 CombatSeed = combatSeed,
                 Auto = auto,
@@ -179,6 +304,7 @@ namespace RuinaSimpleCoop.Features.BattleSync
             var stage = StageController.Instance;
             var pkt = new BattleRollDiceSyncPacket
             {
+                BattleSessionId = _activeBattleSessionId,
                 Action = action,
                 RoundTurn = stage != null ? stage.RoundTurn : 0,
                 StagePhase = stage != null ? (int)stage.Phase : -1
@@ -371,6 +497,8 @@ namespace RuinaSimpleCoop.Features.BattleSync
 
                 // Apply combat RNG seed right before combat phase starts
                 BattleRngAndSpeedService.ApplySeed(pkt.CombatSeed);
+                BattleDiceDeterminismService.OnCombatStarted(pkt.RoundTurn, pkt.CombatSeed);
+                ResetAllBattleReadyFlags(broadcast: false);
 
                 // Always pass auto: true on Client so vanilla's (!auto && !_bFirstInputEntered) guard
                 // never silently drops the turn start when Client didn't click/press anything this round!

@@ -5,12 +5,15 @@ using UnityEngine;
 namespace RuinaSimpleCoop.UI
 {
     /// <summary>
-    /// Compact in-battle Co-op HUD showing per-player Ready indicators,
-    /// Client READY toggle (indicator only), Host Start Turn button,
-    /// and Reconnect / Disconnect Takeover status banners.
+    /// Mode 2 (In-Battle) compact Co-op HUD showing per-player Ready indicators (Red/Green)
+    /// for BOTH Host and Client, Host Start Turn button (never blocked by Ready state),
+    /// Host Scene-Ready Barrier status + Force Start, and Reconnect status banners.
     /// </summary>
     public static class BattleHudOverlay
     {
+        private static readonly Color ReadyGreen = new Color(0.28f, 0.92f, 0.40f);
+        private static readonly Color NotReadyRed = new Color(0.95f, 0.34f, 0.34f);
+
         public static void Draw()
         {
             if (CoopSessionState.Role == CoopRole.Offline) return;
@@ -27,11 +30,24 @@ namespace RuinaSimpleCoop.UI
             if (!BattleTurnSyncService.IsBattleActive) return;
 
             GUI.depth = -910;
-            bool isPicking = BattleTurnSyncService.IsInCardSelectionPhase;
-            int playerCount = CoopSessionState.Players.Count;
 
-            float width = 250f;
-            float height = 66f + (playerCount * 22f) + (isPicking ? 36f : 0f);
+            bool isHost = CoopSessionState.Role == CoopRole.Host;
+            int readyScenes = 0;
+            int expectedScenes = 0;
+            bool waitingBarrier = isHost && BattleTurnSyncService.IsHostWaitingForClientScenes(out readyScenes, out expectedScenes);
+            bool isPicking = BattleTurnSyncService.IsInCardSelectionPhase;
+            bool canToggleReady = !CoopSessionState.IsSpectatorMode && (isPicking || !waitingBarrier);
+
+            int playerCount = CoopSessionState.Players.Count;
+            float extraButtonsHeight = 0f;
+            if (waitingBarrier) extraButtonsHeight += 48f;
+            if (isPicking)
+            {
+                extraButtonsHeight += isHost ? 66f : 36f;
+            }
+
+            float width = 256f;
+            float height = 66f + (playerCount * 22f) + extraButtonsHeight;
             float x = Screen.width - width - 14f;
             float y = 14f;
 
@@ -42,23 +58,23 @@ namespace RuinaSimpleCoop.UI
             var stage = StageController.Instance;
             int round = stage != null ? stage.RoundTurn : 0;
             int speed = BattleRngAndSpeedService.GetCurrentTimeLevel();
-            string roleTag = CoopSessionState.Role == CoopRole.Host ? "HOST" : "CLIENT";
+            string roleTag = isHost ? "HOST" : "CLIENT";
 
             GUILayout.Label($"<b>Co-op Battle ({roleTag})</b>  |  R{round}  |  {speed}x");
-            GUILayout.Label(isPicking ? "Phase: Card Selection" : "Phase: Combat / Resolving");
+            GUILayout.Label(waitingBarrier
+                ? $"Syncing Clients ({readyScenes}/{expectedScenes})..."
+                : (isPicking ? "Phase: Card Selection" : "Phase: Combat / Resolving"));
 
             for (int i = 0; i < CoopSessionState.Players.Count; i++)
             {
                 var p = CoopSessionState.Players[i];
+                if (p == null) continue;
+
+                string rolePrefix = p.IsHost ? "[H] " : "";
                 string badge;
                 Color prevColor = GUI.color;
 
-                if (p.IsHost)
-                {
-                    GUI.color = new Color(1f, 0.9f, 0.45f);
-                    badge = "[HOST]";
-                }
-                else if (p.IsTakenOverByHost && !p.IsConnected)
+                if (p.IsTakenOverByHost && !p.IsConnected)
                 {
                     GUI.color = new Color(1f, 0.55f, 0.25f);
                     badge = "[DC: HOST]";
@@ -70,17 +86,17 @@ namespace RuinaSimpleCoop.UI
                 }
                 else if (p.IsBattleReady)
                 {
-                    GUI.color = new Color(0.35f, 1f, 0.45f);
+                    GUI.color = ReadyGreen;
                     badge = "[READY]";
                 }
                 else
                 {
-                    GUI.color = new Color(0.8f, 0.8f, 0.8f);
-                    badge = "[PICKING]";
+                    GUI.color = NotReadyRed;
+                    badge = "[NOT READY]";
                 }
 
                 GUILayout.BeginHorizontal();
-                GUILayout.Label(p.PlayerName ?? "Player", GUILayout.Width(135f));
+                GUILayout.Label($"{rolePrefix}{p.PlayerName ?? "Player"}", GUILayout.Width(138f));
                 GUILayout.FlexibleSpace();
                 GUILayout.Label(badge);
                 GUILayout.EndHorizontal();
@@ -88,27 +104,41 @@ namespace RuinaSimpleCoop.UI
                 GUI.color = prevColor;
             }
 
+            if (waitingBarrier)
+            {
+                GUILayout.Space(4f);
+                if (GUILayout.Button("Force Start Round (Host)", GUILayout.Height(26f)))
+                {
+                    BattleTurnSyncService.HostForceStartBattleScene();
+                }
+            }
+
             if (isPicking)
             {
                 GUILayout.Space(4f);
-                if (CoopSessionState.Role == CoopRole.Host)
-                {
-                    if (GUILayout.Button("Start Turn (Host)", GUILayout.Height(26f)))
-                    {
-                        BattleTurnSyncService.HostTriggerStartTurnFromHud();
-                    }
-                }
-                else if (!CoopSessionState.IsSpectatorMode)
+
+                // Both Host and Client get the advisory Red/Green Ready toggle button
+                if (canToggleReady)
                 {
                     var local = CoopSessionState.GetLocalPlayer();
                     bool isReady = local != null && local.IsBattleReady;
                     Color prevColor = GUI.color;
-                    GUI.color = isReady ? new Color(0.35f, 1f, 0.45f) : Color.white;
-                    if (GUILayout.Button(isReady ? "READY (ON) — Click to Cancel" : "Click when READY", GUILayout.Height(26f)))
+                    GUI.color = isReady ? ReadyGreen : NotReadyRed;
+                    if (GUILayout.Button(isReady ? "READY (ON)" : "NOT READY (OFF)", GUILayout.Height(26f)))
                     {
                         BattleTurnSyncService.SetLocalBattleReady(!isReady);
                     }
                     GUI.color = prevColor;
+                }
+
+                // Host can always start the turn immediately regardless of Ready status
+                if (isHost)
+                {
+                    GUILayout.Space(3f);
+                    if (GUILayout.Button("Start Turn (Host)", GUILayout.Height(26f)))
+                    {
+                        BattleTurnSyncService.HostTriggerStartTurnFromHud();
+                    }
                 }
             }
 

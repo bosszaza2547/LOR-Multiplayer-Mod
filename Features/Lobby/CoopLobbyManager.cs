@@ -163,7 +163,7 @@ namespace RuinaSimpleCoop.Features.Lobby
                 ConnectionId = null,
                 IsHost = true,
                 IsConnected = true,
-                IsReady = true,
+                IsReady = false,
                 IsDummy = false,
                 FloorAffinity = restoredFloor,
                 ExtraAssistants = restoredExtras
@@ -417,6 +417,7 @@ namespace RuinaSimpleCoop.Features.Lobby
 
             DummyClientManager.Tick();
             StageSyncService.Tick();
+            PlayerLoadoutProfileService.TickFlushDirtyProfile();
         }
 
         private static void HandleHostEvent(ServerEvent evt)
@@ -558,6 +559,20 @@ namespace RuinaSimpleCoop.Features.Lobby
                     var sender = FindPlayerByConnectionId(connId);
                     var req = JsonUtility.FromJson<EmotionChoiceSubmitPacket>(packet.JsonPayload);
                     PerPlayerEmotionService.HostHandleChoiceSubmit(sender, req);
+                    break;
+                }
+
+                case PacketType.RequestFullSnapshot:
+                {
+                    SharedInventoryService.HostHandleFullSnapshotRequest(connId);
+                    break;
+                }
+
+                case PacketType.BattleSceneReady:
+                {
+                    var sender = FindPlayerByConnectionId(connId);
+                    var req = JsonUtility.FromJson<BattleSceneReadyPacket>(packet.JsonPayload);
+                    BattleTurnSyncService.HostHandleClientSceneReady(sender, req);
                     break;
                 }
             }
@@ -867,6 +882,13 @@ namespace RuinaSimpleCoop.Features.Lobby
                     break;
                 }
 
+                case PacketType.LoadoutDeltaSync:
+                {
+                    var delta = PacketSerializer.Deserialize<LoadoutDeltaPacket>(packet.JsonPayload);
+                    LoadoutDeltaService.ClientHandleLoadoutDelta(delta);
+                    break;
+                }
+
                 case PacketType.LoadoutActionResult:
                 {
                     var res = JsonUtility.FromJson<LoadoutActionResultPacket>(packet.JsonPayload);
@@ -1129,9 +1151,11 @@ namespace RuinaSimpleCoop.Features.Lobby
             }
 
             UnitOwnershipService.ApplyOwnerNameTags();
-            FloorRosterService.RefreshActiveRosterUi();
-            SharedInventoryService.HostBroadcastSnapshot($"{playerName} updated their appearance.");
+            SephirahType curSep = global::UI.UIController.Instance != null ? global::UI.UIController.Instance.CurrentSephirah : SephirahType.None;
+            var portraitUnit = curSep != SephirahType.None ? UnitOwnershipService.GetUnitBySlot(curSep, slotIndex) : null;
+            FloorRosterService.RefreshActiveRosterUi(reloadPortraits: true, singlePortraitUnit: portraitUnit);
             PlayerAppearanceService.HostBroadcastAllSavedAppearances(_profileStore);
+            CoopSessionState.StatusMessage = $"{playerName} updated their appearance.";
         }
 
         public static void HostBroadcastCurrentLobbyState(string notice)

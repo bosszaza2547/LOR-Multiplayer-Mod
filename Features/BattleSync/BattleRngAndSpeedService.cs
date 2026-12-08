@@ -31,9 +31,26 @@ namespace RuinaSimpleCoop.Features.BattleSync
         public static int LastAppliedRoundTurn { get; private set; } = -1;
         public static int CurrentHostTimeLevel { get; private set; } = 1;
 
-        public static void Reset()
+        public static void Reset(int preserveAfterSessionId = int.MaxValue)
         {
-            PendingRoundSeeds.Clear();
+            if (preserveAfterSessionId == int.MaxValue)
+            {
+                PendingRoundSeeds.Clear();
+            }
+            else
+            {
+                var kept = new List<BattleRngSeedSyncPacket>();
+                while (PendingRoundSeeds.Count > 0)
+                {
+                    var item = PendingRoundSeeds.Dequeue();
+                    if (item != null && item.BattleSessionId > preserveAfterSessionId)
+                    {
+                        kept.Add(item);
+                    }
+                }
+                for (int i = 0; i < kept.Count; i++) PendingRoundSeeds.Enqueue(kept[i]);
+            }
+
             _gameplayRng = null;
             LastAppliedRoundSeed = 0;
             LastAppliedRoundTurn = -1;
@@ -85,6 +102,7 @@ namespace RuinaSimpleCoop.Features.BattleSync
             {
                 var pkt = new BattleRngSeedSyncPacket
                 {
+                    BattleSessionId = StageSync.StageSyncService.CurrentBattleSessionId,
                     SeedPhase = seedPhase,
                     RoundTurn = roundTurn,
                     Seed = seed

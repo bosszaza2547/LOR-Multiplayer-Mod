@@ -22,8 +22,19 @@ namespace RuinaSimpleCoop.Features.StageSync
         private static StagePrepareSyncPacket _lastHostPreparePacket;
         private static StageStartBattleSyncPacket _pendingClientStartBattle;
         private static float _pendingStartBattleReceivedAt;
+        private static float _nextPendingStartAttemptAt;
         private static bool _pendingStartBattlePrepared;
+        private static int _lastEnteredBattleSessionId;
+        public static int CurrentBattleSessionId { get; private set; }
         public static bool IsCurrentStageStoryLocked { get; private set; }
+
+        public static void ResetSessionIds()
+        {
+            CurrentBattleSessionId = 0;
+            _lastEnteredBattleSessionId = 0;
+            _pendingClientStartBattle = null;
+            _pendingStartBattlePrepared = false;
+        }
 
         public static bool IsStoryLockedStage(StageClassInfo stageInfo)
         {
@@ -85,9 +96,6 @@ namespace RuinaSimpleCoop.Features.StageSync
 
             bool storyLocked = IsStoryLockedStage(stageInfo);
             IsCurrentStageStoryLocked = storyLocked;
-
-            // Ensure Clients have the latest loadouts before opening BattleSetting
-            SharedInventoryService.HostBroadcastSnapshot(null);
 
             var pkt = new StagePrepareSyncPacket
             {
@@ -155,11 +163,14 @@ namespace RuinaSimpleCoop.Features.StageSync
             bool storyLocked = IsStoryLockedStage(stageInfo);
             IsCurrentStageStoryLocked = storyLocked;
 
-            // Push final loadout snapshot right before battle starts
-            SharedInventoryService.HostBroadcastSnapshot("Host started the stage!");
+            // Flush any debounced profile writes before entering battle
+            Appearance.PlayerLoadoutProfileService.FlushDirtyProfileImmediate();
+
+            CurrentBattleSessionId++;
 
             var pkt = new StageStartBattleSyncPacket
             {
+                BattleSessionId = CurrentBattleSessionId,
                 StageId = stageInfo != null && stageInfo.id != null ? stageInfo.id.id : -1,
                 StagePackageId = stageInfo != null && stageInfo.id != null ? (stageInfo.id.packageId ?? "") : "",
                 Sephirah = (int)sep,
@@ -557,13 +568,18 @@ namespace RuinaSimpleCoop.Features.StageSync
 
             IsCurrentStageStoryLocked = pkt.IsStoryLocked;
             CoopSessionState.IsSpectatorMode = pkt.ClientIsSpectator;
+            if (pkt.BattleSessionId > CurrentBattleSessionId)
+            {
+                CurrentBattleSessionId = pkt.BattleSessionId;
+            }
 
             _pendingClientStartBattle = pkt;
             _pendingStartBattleReceivedAt = Time.realtimeSinceStartup;
+            _nextPendingStartAttemptAt = 0f;
             _pendingStartBattlePrepared = false;
 
-            // Try immediately; if BattleSetting is still mid-transition, TickClient() will
-            // fire OnClickBattleStart() on the exact frame UIBattleSettingPanel finishes opening.
+            // Try immediately; if Client is still exiting Victory/BattleResult or BattleSetting is still
+            // mid-transition, TickClient() will keep retrying cleanly without dropping this packet.
             TickClient();
         }
 
@@ -577,8 +593,27 @@ namespace RuinaSimpleCoop.Features.StageSync
                 return;
             }
 
+            var pkt = _pendingClientStartBattle;
+
+            // Only consider this start request fulfilled if Client has entered THIS specific battle session
             if (RuinaSimpleCoop.Features.BattleSync.BattleTurnSyncService.IsBattleActive)
             {
+                if (_lastEnteredBattleSessionId == pkt.BattleSessionId && pkt.BattleSessionId > 0)
+                {
+                    _pendingClientStartBattle = null;
+                    return;
+                }
+
+                // Client is still finishing the PREVIOUS battle (e.g. Victory banner / EndBattlePhase).
+                // NEVER drop _pendingClientStartBattle — wait patiently for the old battle scene to close!
+                return;
+            }
+
+            float now = Time.realtimeSinceStartup;
+            float elapsed = now - _pendingStartBattleReceivedAt;
+            if (elapsed > 25.0f)
+            {
+                Debug.LogWarning("[RuinaSimpleCoop] Pending StageStartBattleSync timed out after 25s.");
                 _pendingClientStartBattle = null;
                 return;
             }
@@ -586,20 +621,60 @@ namespace RuinaSimpleCoop.Features.StageSync
             var uiCtrl = global::UI.UIController.Instance;
             if (uiCtrl == null) return;
 
-            var pkt = _pendingClientStartBattle;
+            // If Client is still on the BattleResult (Victory/Defeat summary) screen while Host has
+            // already started the next Act/stage, auto-close BattleResult so Client can follow immediately.
+            var resultPanel = uiCtrl.GetUIPanel(global::UI.UIPanelType.BattleResult) as global::UI.UIBattleResultPanel;
+            if ((uiCtrl.CurrentUIPhase == global::UI.UIPhase.BattleResult) ||
+                (resultPanel != null && resultPanel.gameObject.activeInHierarchy))
+            {
+                if (now >= _nextPendingStartAttemptAt)
+                {
+                    _nextPendingStartAttemptAt = now + 0.4f;
+                    try
+                    {
+                        CoopSessionState.IsApplyingNetworkSync = true;
+                        if (resultPanel != null)
+                        {
+                            resultPanel.OnClickEndBattleButton();
+                        }
+                        else
+                        {
+                            uiCtrl.CallUIPhase(global::UI.UIPhase.Sephirah);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.LogWarning($"[RuinaSimpleCoop] Auto-close BattleResult warning: {ex.Message}");
+                    }
+                    finally
+                    {
+                        CoopSessionState.IsApplyingNetworkSync = false;
+                    }
+                }
+                return;
+            }
+
             var stageModel = StageController.Instance != null ? StageController.Instance.GetStageModel() : null;
             if (stageModel == null && pkt.StageId >= 0)
             {
-                if (!_pendingStartBattlePrepared)
+                if (!_pendingStartBattlePrepared && now >= _nextPendingStartAttemptAt)
                 {
                     _pendingStartBattlePrepared = true;
+                    _nextPendingStartAttemptAt = now + 0.4f;
                     try
                     {
                         CoopSessionState.IsApplyingNetworkSync = true;
                         var stageInfo = ResolveStageClassInfo(pkt.StagePackageId, pkt.StageId);
                         if (stageInfo != null)
                         {
-                            uiCtrl.PrepareBattle(stageInfo, new List<DropBookXmlInfo>());
+                            if (pkt.IsCreatureBattle && (SephirahType)pkt.Sephirah != SephirahType.None)
+                            {
+                                uiCtrl.OnClickStartCreatureStage((SephirahType)pkt.Sephirah);
+                            }
+                            else
+                            {
+                                uiCtrl.PrepareBattle(stageInfo, new List<DropBookXmlInfo>());
+                            }
                         }
                     }
                     catch (Exception ex)
@@ -616,16 +691,19 @@ namespace RuinaSimpleCoop.Features.StageSync
 
             var battleSetting = uiCtrl.GetUIPanel(global::UI.UIPanelType.BattleSetting) as global::UI.UIBattleSettingPanel;
             bool battleSettingReady = battleSetting != null && battleSetting.gameObject.activeInHierarchy;
-            float elapsed = Time.realtimeSinceStartup - _pendingStartBattleReceivedAt;
 
             // Wait for PrepareBattle's curtain/fade transition to activate UIBattleSettingPanel
-            // (up to 1.5s before falling back to direct OnClickGameStart).
-            if (!battleSettingReady && elapsed < 1.5f)
+            // (up to 3.0s before falling back to direct OnClickGameStart).
+            if (!battleSettingReady && elapsed < 3.0f)
             {
                 return;
             }
 
-            _pendingClientStartBattle = null;
+            if (now < _nextPendingStartAttemptAt)
+            {
+                return;
+            }
+            _nextPendingStartAttemptAt = now + 0.5f;
 
             try
             {
@@ -643,6 +721,8 @@ namespace RuinaSimpleCoop.Features.StageSync
                     RuinaSimpleCoop.Features.Roster.FloorRosterService.ApplyToAllOpenedFloors(CoopSessionState.GetDesiredUnitCount());
                 }
 
+                _lastEnteredBattleSessionId = pkt.BattleSessionId;
+
                 if (battleSettingReady)
                 {
                     battleSetting.SetCurrentSephirahButton();
@@ -655,6 +735,13 @@ namespace RuinaSimpleCoop.Features.StageSync
                 else
                 {
                     uiCtrl.OnClickGameStart();
+                }
+
+                // Clear pending only if the stage actually began transitioning or battle became active
+                if (RuinaSimpleCoop.Features.BattleSync.BattleTurnSyncService.IsBattleActive ||
+                    (StageController.Instance != null && StageController.Instance.State == StageController.StageState.Battle))
+                {
+                    _pendingClientStartBattle = null;
                 }
 
                 CoopSessionState.StatusMessage = pkt.ClientIsSpectator

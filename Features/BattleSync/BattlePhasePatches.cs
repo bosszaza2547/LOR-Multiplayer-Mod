@@ -40,10 +40,17 @@ namespace RuinaSimpleCoop.Features.BattleSync
             {
                 if (_lastHostSeededRound != roundTurn)
                 {
+                    // On Round 1, wait briefly for connected Clients to finish exiting Victory and enter the battle scene
+                    if (roundTurn <= 1 && BattleTurnSyncService.IsHostWaitingForClientScenes(out _, out _))
+                    {
+                        return false;
+                    }
+
                     _lastHostSeededRound = roundTurn;
-                    BattleRngAndSpeedService.HostGenerateAndBroadcastSeed(
+                    int roundSeed = BattleRngAndSpeedService.HostGenerateAndBroadcastSeed(
                         Network.Packets.BattleSeedPhase.RoundStart,
                         roundTurn);
+                    BattleDiceDeterminismService.OnRoundStarted(roundTurn, roundSeed);
                     BattleTurnSyncService.OnRoundStarted(roundTurn);
                 }
                 return true;
@@ -56,9 +63,10 @@ namespace RuinaSimpleCoop.Features.BattleSync
                     return true;
                 }
 
-                if (BattleRngAndSpeedService.ClientTryConsumeRoundSeed(roundTurn, out _))
+                if (BattleRngAndSpeedService.ClientTryConsumeRoundSeed(roundTurn, out int roundSeed))
                 {
                     _lastClientSeededRound = roundTurn;
+                    BattleDiceDeterminismService.OnRoundStarted(roundTurn, roundSeed);
                     BattleTurnSyncService.OnRoundStarted(roundTurn);
                     return true;
                 }

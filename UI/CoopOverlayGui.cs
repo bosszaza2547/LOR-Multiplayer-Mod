@@ -44,7 +44,7 @@ namespace RuinaSimpleCoop.UI
                 WindowId,
                 _windowRect,
                 DrawWindowContents,
-                "Ruina Simple Co-op (F6) — v1.0.2-beta");
+                "Ruina Simple Co-op (F6) — v1.0.3-beta");
         }
 
         private void EnsureInputsInitialized()
@@ -174,11 +174,14 @@ namespace RuinaSimpleCoop.UI
                     CycleLocalFloorAffinity(local.FloorAffinity, +1);
                 }
                 GUILayout.FlexibleSpace();
+                Color prevReadyColor = GUI.color;
+                GUI.color = local.IsReady ? new Color(0.28f, 0.92f, 0.40f) : new Color(0.95f, 0.34f, 0.34f);
                 string readyLabel = local.IsReady ? "Ready: ON" : "Ready: OFF";
                 if (GUILayout.Button(readyLabel, GUILayout.Width(96f), GUILayout.Height(24f)))
                 {
                     CoopLobbyManager.SetLocalReady(!local.IsReady);
                 }
+                GUI.color = prevReadyColor;
                 GUILayout.EndHorizontal();
             }
 

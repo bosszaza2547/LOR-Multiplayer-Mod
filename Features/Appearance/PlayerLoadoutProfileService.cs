@@ -35,10 +35,37 @@ namespace RuinaSimpleCoop.Features.Appearance
 
         // Tracks which (PlayerId, IsExtraAssistant, AssistantOrdinal) currently occupies each lobby SlotIndex (0..4)
         private static readonly Dictionary<int, SlotBinding> ActiveSlotBindings = new Dictionary<int, SlotBinding>();
+        private static ProfileStore _dirtyProfileStore;
+        private static float _dirtyProfileFlushAt;
 
         public static void ResetSessionState()
         {
+            FlushDirtyProfileImmediate();
             ActiveSlotBindings.Clear();
+        }
+
+        public static void MarkProfileDirty(ProfileStore store)
+        {
+            if (store == null) return;
+            _dirtyProfileStore = store;
+            _dirtyProfileFlushAt = Time.realtimeSinceStartup + 1.5f;
+        }
+
+        public static void TickFlushDirtyProfile()
+        {
+            if (_dirtyProfileStore == null) return;
+            if (Time.realtimeSinceStartup >= _dirtyProfileFlushAt)
+            {
+                FlushDirtyProfileImmediate();
+            }
+        }
+
+        public static void FlushDirtyProfileImmediate()
+        {
+            if (_dirtyProfileStore == null) return;
+            var store = _dirtyProfileStore;
+            _dirtyProfileStore = null;
+            try { store.Save(); } catch { }
         }
 
         public static int ComputeAssistantOrdinal(int targetSlotIndex)
@@ -275,7 +302,7 @@ namespace RuinaSimpleCoop.Features.Appearance
             }
 
             SaveUnitOnFloorForBinding(store, binding, unitFloor, sourceUnit, saveCosmetics: true, allowOverwriteWithBasicBook: allowOverwriteWithBasicBook);
-            store.Save();
+            MarkProfileDirty(store);
         }
 
         private static void SaveAllFloorsForBinding(ProfileStore store, int slotIndex, SlotBinding binding, bool allowOverwriteWithBasicBook)
@@ -615,7 +642,7 @@ namespace RuinaSimpleCoop.Features.Appearance
             {
                 PropagateBattleSymbolsAcrossFloors(slotIdx, state, skipAlreadyUpdatedUnit: unit);
                 CoopLobbyManager.HostSaveSlotProfile(slotIdx, unit);
-                SharedInventoryService.HostBroadcastSnapshot("Host updated Battle Symbols.");
+                LoadoutDeltaService.HostBroadcastBattleSymbol(slotIdx, state, "Host updated Battle Symbols.");
             }
         }
 
@@ -642,8 +669,8 @@ namespace RuinaSimpleCoop.Features.Appearance
 
             PropagateBattleSymbolsAcrossFloors(req.SlotIndex, state);
             HostSaveSlotToProfile(store, req.SlotIndex, unit);
-            FloorRosterService.RefreshActiveRosterUi(reloadPortraits: false);
-            SharedInventoryService.HostBroadcastSnapshot($"{sender.PlayerName} updated Battle Symbols.");
+            FloorRosterService.RefreshActiveRosterUi(reloadPortraits: true, singlePortraitUnit: unit);
+            LoadoutDeltaService.HostBroadcastBattleSymbol(req.SlotIndex, state, $"{sender.PlayerName} updated Battle Symbols.");
         }
 
         private static void PropagateBattleSymbolsAcrossFloors(int slotIndex, BattleSymbolStateDto state, UnitDataModel skipAlreadyUpdatedUnit = null)

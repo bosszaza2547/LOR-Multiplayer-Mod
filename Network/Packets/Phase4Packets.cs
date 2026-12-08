@@ -21,6 +21,7 @@ namespace RuinaSimpleCoop.Network.Packets
     [Serializable]
     public class BattleRngSeedSyncPacket
     {
+        public int BattleSessionId;
         public int SeedPhase; // BattleSeedPhase
         public int RoundTurn;
         public int Seed;
@@ -64,6 +65,7 @@ namespace RuinaSimpleCoop.Network.Packets
     [Serializable]
     public class BattleTurnStartSyncPacket
     {
+        public int BattleSessionId;
         public int RoundTurn;
         public int CombatSeed;
         public bool Auto;
@@ -75,6 +77,13 @@ namespace RuinaSimpleCoop.Network.Packets
     {
         public string PlayerId;
         public bool IsReady;
+    }
+
+    [Serializable]
+    public class BattleSceneReadyPacket
+    {
+        public string PlayerId;
+        public int BattleSessionId;
     }
 
     [Serializable]
@@ -94,9 +103,17 @@ namespace RuinaSimpleCoop.Network.Packets
     [Serializable]
     public class BattleRollDiceSyncPacket
     {
+        public int BattleSessionId;
         public int Action; // 0 = StopSpeedDiceRoll, 1 = SkipRoundStartUI
         public int RoundTurn;
         public int StagePhase; // (int)StageController.StagePhase when Host triggered it
+    }
+
+    [Serializable]
+    public class UnitKeywordBufDto
+    {
+        public int BufType; // (int)KeywordBuf
+        public int Stack;
     }
 
     [Serializable]
@@ -111,6 +128,8 @@ namespace RuinaSimpleCoop.Network.Packets
         public int EmotionLevel;
         public bool IsDead;
         public List<int> SpeedValues = new List<int>();
+        public List<bool> SpeedBreaked = new List<bool>();
+        public List<UnitKeywordBufDto> KeywordBufs = new List<UnitKeywordBufDto>();
         public List<int> HandCardIds = new List<int>();
         public List<string> HandCardPackageIds = new List<string>();
     }
@@ -130,6 +149,7 @@ namespace RuinaSimpleCoop.Network.Packets
     [Serializable]
     public class BattleRoundStateSyncPacket
     {
+        public int BattleSessionId;
         public int RoundTurn;
         public bool IsMidRoundHandRefresh;
         public List<UnitRoundStateDto> Units = new List<UnitRoundStateDto>();

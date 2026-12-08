@@ -34,6 +34,8 @@ namespace RuinaSimpleCoop.Network
         StageFloorSync = 31,
         StageLeavePrepareSync = 32,
         StageToggleSync = 33,
+        LoadoutDeltaSync = 34,
+        RequestFullSnapshot = 35,
 
         // Phase 4: Battle Sync & Combat UX
         BattleRngSeedSync = 40,
@@ -48,6 +50,7 @@ namespace RuinaSimpleCoop.Network
         AppearanceSyncRequest = 49,
         AppearanceSyncBroadcast = 50,
         BattleSymbolSyncRequest = 51,
+        BattleSceneReady = 52,
 
         // Phase 5: Per-Player Abnormality & E.G.O Selection
         EmotionOfferBatch = 60,

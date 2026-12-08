@@ -32,9 +32,26 @@ namespace RuinaSimpleCoop.Features.BattleSync
 
         public static bool HasPendingRoundState => PendingRoundStates.Count > 0;
 
-        public static void Reset()
+        public static void Reset(int preserveAfterSessionId = int.MaxValue)
         {
-            PendingRoundStates.Clear();
+            if (preserveAfterSessionId == int.MaxValue)
+            {
+                PendingRoundStates.Clear();
+            }
+            else
+            {
+                var kept = new List<BattleRoundStateSyncPacket>();
+                while (PendingRoundStates.Count > 0)
+                {
+                    var item = PendingRoundStates.Dequeue();
+                    if (item != null && item.BattleSessionId > preserveAfterSessionId)
+                    {
+                        kept.Add(item);
+                    }
+                }
+                for (int i = 0; i < kept.Count; i++) PendingRoundStates.Enqueue(kept[i]);
+            }
+
             _lastHostBroadcastRound = -1;
             _lastClientAppliedRound = -1;
         }
@@ -50,7 +67,11 @@ namespace RuinaSimpleCoop.Features.BattleSync
             if (_lastHostBroadcastRound == round) return;
             _lastHostBroadcastRound = round;
 
-            var pkt = new BattleRoundStateSyncPacket { RoundTurn = round };
+            var pkt = new BattleRoundStateSyncPacket
+            {
+                BattleSessionId = StageSync.StageSyncService.CurrentBattleSessionId,
+                RoundTurn = round
+            };
 
             CaptureFactionUnits(bom, Faction.Player, pkt, includeHand: true);
             CaptureFactionUnits(bom, Faction.Enemy, pkt, includeHand: false);
@@ -72,6 +93,7 @@ namespace RuinaSimpleCoop.Features.BattleSync
 
             var pkt = new BattleRoundStateSyncPacket
             {
+                BattleSessionId = StageSync.StageSyncService.CurrentBattleSessionId,
                 RoundTurn = stage.RoundTurn,
                 IsMidRoundHandRefresh = true
             };
@@ -184,7 +206,25 @@ namespace RuinaSimpleCoop.Features.BattleSync
                 {
                     for (int s = 0; s < unit.speedDiceResult.Count; s++)
                     {
-                        dto.SpeedValues.Add(unit.speedDiceResult[s] != null ? unit.speedDiceResult[s].value : 1);
+                        var sd = unit.speedDiceResult[s];
+                        dto.SpeedValues.Add(sd != null ? sd.value : 1);
+                        dto.SpeedBreaked.Add(sd != null && sd.breaked);
+                    }
+                }
+
+                // Capture all active Keyword Buffs/Debuffs (Smoke, Charge, Burn, Bleed, Strength, Feeble, Fragile, Paralysis, etc.)
+                var activeBufs = unit.bufListDetail?.GetActivatedBufList();
+                if (activeBufs != null)
+                {
+                    for (int b = 0; b < activeBufs.Count; b++)
+                    {
+                        var buf = activeBufs[b];
+                        if (buf == null || buf.IsDestroyed() || buf.bufType == KeywordBuf.None || buf.stack <= 0) continue;
+                        dto.KeywordBufs.Add(new UnitKeywordBufDto
+                        {
+                            BufType = (int)buf.bufType,
+                            Stack = buf.stack
+                        });
                     }
                 }
 
@@ -268,13 +308,26 @@ namespace RuinaSimpleCoop.Features.BattleSync
                 var unit = bom.GetUnitWithIndex((Faction)dto.Faction, dto.UnitIndex);
                 if (unit == null) continue;
 
-                // 0. Reconcile HP / Stagger / Light / Emotion / Death to match Host authoritatively
+                // 0. Reconcile HP / Stagger / Light / Emotion / Death (including Revive if Client died but Host survived!)
                 if (dto.HasStats)
                 {
                     if (dto.IsDead && !unit.IsDead())
                     {
                         unit.Die();
                         continue;
+                    }
+
+                    if (!dto.IsDead && unit.IsDead())
+                    {
+                        try
+                        {
+                            unit.Revive(Math.Max(1, dto.Hp));
+                            unit.view?.EnableView(true);
+                        }
+                        catch (Exception revEx)
+                        {
+                            Debug.LogWarning($"[RuinaSimpleCoop] Unit revive sync warning: {revEx.Message}");
+                        }
                     }
 
                     if (!unit.IsDead())
@@ -295,12 +348,13 @@ namespace RuinaSimpleCoop.Features.BattleSync
                         {
                             unit.emotionDetail.SetEmotionLevel(dto.EmotionLevel);
                         }
+                        ReconcileKeywordBufs(unit, dto.KeywordBufs);
                     }
                 }
 
                 if (unit.IsDead()) continue;
 
-                // 1. Overwrite Speed Dice roll values & update UI
+                // 1. Overwrite Speed Dice roll values & breaked state & update UI
                 if (unit.speedDiceResult != null && dto.SpeedValues != null)
                 {
                     int count = Math.Min(unit.speedDiceResult.Count, dto.SpeedValues.Count);
@@ -309,6 +363,10 @@ namespace RuinaSimpleCoop.Features.BattleSync
                         if (unit.speedDiceResult[s] != null)
                         {
                             unit.speedDiceResult[s].value = dto.SpeedValues[s];
+                            if (dto.SpeedBreaked != null && s < dto.SpeedBreaked.Count)
+                            {
+                                unit.speedDiceResult[s].breaked = dto.SpeedBreaked[s];
+                            }
                         }
                     }
 
@@ -323,6 +381,62 @@ namespace RuinaSimpleCoop.Features.BattleSync
                 {
                     ReconcileHandCards(unit, dto.HandCardIds, dto.HandCardPackageIds);
                 }
+            }
+        }
+
+        private static void ReconcileKeywordBufs(BattleUnitModel unit, List<UnitKeywordBufDto> desiredBufs)
+        {
+            var detail = unit?.bufListDetail;
+            if (detail == null || desiredBufs == null) return;
+
+            try
+            {
+                var desiredMap = new Dictionary<KeywordBuf, int>();
+                for (int i = 0; i < desiredBufs.Count; i++)
+                {
+                    var d = desiredBufs[i];
+                    if (d == null || d.Stack <= 0) continue;
+                    var kw = (KeywordBuf)d.BufType;
+                    if (kw == KeywordBuf.None) continue;
+                    desiredMap[kw] = d.Stack;
+                }
+
+                // Remove or adjust existing active keyword buffs that don't match Host
+                var active = detail.GetActivatedBufList();
+                if (active != null)
+                {
+                    for (int i = active.Count - 1; i >= 0; i--)
+                    {
+                        var buf = active[i];
+                        if (buf == null || buf.IsDestroyed() || buf.bufType == KeywordBuf.None) continue;
+
+                        if (desiredMap.TryGetValue(buf.bufType, out int targetStack))
+                        {
+                            buf.stack = targetStack;
+                            desiredMap.Remove(buf.bufType);
+                        }
+                        else
+                        {
+                            buf.Destroy();
+                        }
+                    }
+                    detail.CheckDestroyedBuf();
+                }
+
+                // Add any missing keyword buffs from Host
+                foreach (var kv in desiredMap)
+                {
+                    detail.AddKeywordBufThisRoundByEtc(kv.Key, kv.Value, null);
+                    var added = detail.GetActivatedBuf(kv.Key);
+                    if (added != null)
+                    {
+                        added.stack = kv.Value;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[RuinaSimpleCoop] ReconcileKeywordBufs warning: {ex.Message}");
             }
         }
 
