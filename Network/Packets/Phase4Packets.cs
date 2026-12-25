@@ -152,6 +152,7 @@ namespace RuinaSimpleCoop.Network.Packets
         public int BattleSessionId;
         public int RoundTurn;
         public bool IsMidRoundHandRefresh;
+        public bool IsPreRollStatSync;
         public List<UnitRoundStateDto> Units = new List<UnitRoundStateDto>();
         public List<EnemyCardSlotDto> EnemyCards = new List<EnemyCardSlotDto>();
     }

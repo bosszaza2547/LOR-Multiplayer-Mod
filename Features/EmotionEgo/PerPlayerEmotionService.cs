@@ -21,6 +21,11 @@ namespace RuinaSimpleCoop.Features.EmotionEgo
     {
         private const int OfferChoiceCount = 3;
 
+        private static readonly HarmonyLib.AccessTools.FieldRef<BattlePersonalEgoCardDetail, List<BattleDiceCardModel>> PersonalEgoCardsAllRef =
+            HarmonyLib.AccessTools.FieldRefAccess<BattlePersonalEgoCardDetail, List<BattleDiceCardModel>>("_cardsAll");
+        private static readonly HarmonyLib.AccessTools.FieldRef<BattlePersonalEgoCardDetail, List<BattleDiceCardModel>> PersonalEgoCardInHandRef =
+            HarmonyLib.AccessTools.FieldRefAccess<BattlePersonalEgoCardDetail, List<BattleDiceCardModel>>("_cardInHand");
+
         private static int _nextSessionId = 1;
         private static EmotionOfferBatchPacket _activeOfferBatch;
         private static readonly Queue<EmotionOfferKind> HostPendingQueue = new Queue<EmotionOfferKind>();
@@ -38,6 +43,7 @@ namespace RuinaSimpleCoop.Features.EmotionEgo
         // Client sync tracking
         private static int _clientFinishedRoundTurn = -1;
         private static int _clientWaitingRoundTurn = -1;
+        private static int _lastHostFinishedBroadcastRound = -1;
         private static string _statusBannerText = "";
 
         public static EmotionOfferBatchPacket ActiveOfferBatch => _activeOfferBatch;
@@ -55,6 +61,7 @@ namespace RuinaSimpleCoop.Features.EmotionEgo
             PickedEgoCardIdsByPlayer.Clear();
             _clientFinishedRoundTurn = -1;
             _clientWaitingRoundTurn = -1;
+            _lastHostFinishedBroadcastRound = -1;
             _statusBannerText = "";
             NativeLevelUpUiBridge.CloseNativeUi();
         }
@@ -112,6 +119,34 @@ namespace RuinaSimpleCoop.Features.EmotionEgo
         public static bool HandleRoundEndChoicePhase(StageController stage)
         {
             if (stage == null) return true;
+
+            // If the battle is already decided (all players dead, or all enemies dead on the final Act/wave),
+            // never stall on Abnormality / E.G.O selection — let both Host & Client advance to Victory/Defeat.
+            if (IsBattleAlreadyDecided(stage))
+            {
+                var floor = stage.GetCurrentStageFloorModel();
+                if (floor?.team != null)
+                {
+                    floor.team.skillPoint = 0;
+                    floor.team.egoSelectionPoint = 0;
+                    if (floor.team.emotionLevel >= floor.team.currentSelectEmotionLevel)
+                    {
+                        floor.team.currentSelectEmotionLevel = floor.team.emotionLevel + 1;
+                    }
+                }
+
+                if (CoopSessionState.Role == CoopRole.Host)
+                {
+                    HostBroadcastRoundFinishedIfNeeded(stage.RoundTurn);
+                }
+
+                _activeOfferBatch = null;
+                _clientWaitingRoundTurn = -1;
+                _statusBannerText = "";
+                NativeLevelUpUiBridge.CloseNativeUi();
+                return true;
+            }
+
             if (CoopSessionState.Role == CoopRole.Host)
             {
                 return HostHandleChoicePhase(stage);
@@ -121,6 +156,55 @@ namespace RuinaSimpleCoop.Features.EmotionEgo
                 return ClientHandleChoicePhase(stage);
             }
             return true;
+        }
+
+        private static bool IsBattleAlreadyDecided(StageController stage)
+        {
+            var mgr = BattleObjectManager.instance;
+            if (mgr == null) return false;
+
+            var alivePlayers = mgr.GetAliveList(Faction.Player);
+            if (alivePlayers == null || alivePlayers.Count == 0) return true;
+
+            var aliveEnemies = mgr.GetAliveList(Faction.Enemy);
+            if (aliveEnemies == null || aliveEnemies.Count == 0)
+            {
+                // Multi-Act stages still have another wave to play; only skip on the final wave.
+                var stageModel = stage.GetStageModel();
+                var currentWave = stage.GetCurrentWaveModel();
+                var waveList = stageModel?.waveList;
+                if (waveList == null || waveList.Count <= 1) return true;
+
+                bool hasNextWave = false;
+                for (int i = 0; i < waveList.Count; i++)
+                {
+                    var w = waveList[i];
+                    if (w != null && !ReferenceEquals(w, currentWave) && !w.IsUnavailable())
+                    {
+                        hasNextWave = true;
+                        break;
+                    }
+                }
+                if (!hasNextWave) return true;
+            }
+
+            return false;
+        }
+
+        private static void HostBroadcastRoundFinishedIfNeeded(int roundTurn)
+        {
+            if (_lastHostFinishedBroadcastRound == roundTurn) return;
+            _lastHostFinishedBroadcastRound = roundTurn;
+
+            var emptyFinish = new EmotionApplyBatchPacket
+            {
+                SessionId = _nextSessionId++,
+                RoundTurn = roundTurn,
+                SessionFinished = true
+            };
+            CoopLobbyManager.HostBroadcast(
+                PacketType.EmotionApplyBatch,
+                PacketSerializer.Serialize(emptyFinish));
         }
 
         private static bool HostHandleChoicePhase(StageController stage)
@@ -143,14 +227,15 @@ namespace RuinaSimpleCoop.Features.EmotionEgo
                     ? (currentEmotionLevel - nextSelectLevel + 1)
                     : 0;
 
-                // E.G.O picks: honor vanilla egoSelectionPoint, AND also trigger when team crosses
-                // Emotion Levels 2..5 in case CurrentFloor (e.g. Keter Lv.1) is lower level than a player's FloorAffinity.
+                // E.G.O picks: match vanilla LoR rule (EmotionBattleTeamModel.UpdateCoin):
+                // Award 1 E.G.O pick when crossing Team Emotion Levels 3, 4, and 5 (for players whose
+                // effective FloorAffinity has Realization cleared, i.e. Floor Level >= 6).
                 int egoPicks = Math.Max(0, floor.team.egoSelectionPoint);
                 if (egoPicks == 0 && abnoPicks > 0)
                 {
                     for (int lv = nextSelectLevel; lv <= currentEmotionLevel; lv++)
                     {
-                        if (lv >= 2 && lv <= 5)
+                        if (lv >= 3 && lv <= 5)
                         {
                             egoPicks++;
                         }
@@ -159,6 +244,10 @@ namespace RuinaSimpleCoop.Features.EmotionEgo
 
                 if (abnoPicks == 0 && egoPicks == 0)
                 {
+                    // Always notify Client that Host is not dealing cards this round so Client
+                    // never hangs on "Waiting for Host to deal Abnormality / E.G.O cards..."
+                    // if Client's local emotion counter ticked over on this round.
+                    HostBroadcastRoundFinishedIfNeeded(stage.RoundTurn);
                     return true;
                 }
 
@@ -345,10 +434,11 @@ namespace RuinaSimpleCoop.Features.EmotionEgo
             var candidates = new List<EmotionCardXmlInfo>();
             var seenKeys = new HashSet<string>(StringComparer.Ordinal);
 
-            // Primary pool: matching emotionLevel; fallback to lower levels if < 3 cards remain
-            for (int lv = Math.Max(1, teamEmotionLevel); lv >= 1 && candidates.Count < OfferChoiceCount; lv--)
+            // Primary pool: matching Abno Tier (1 for Team Lv 1-2, 2 for Lv 3-4, 3 for Lv 5);
+            // fallback to lower tiers if < 3 unpicked cards remain.
+            for (int g = targetGrade; g >= 1 && candidates.Count < OfferChoiceCount; g--)
             {
-                var list = xmlList.GetDataList(sephirah, floorLevel, lv);
+                var list = xmlList.GetDataList(sephirah, floorLevel, g);
                 if (list == null) continue;
 
                 for (int i = 0; i < list.Count; i++)
@@ -405,19 +495,18 @@ namespace RuinaSimpleCoop.Features.EmotionEgo
             if (egoList == null) return result;
 
             int floorLevel = GetHostFloorLevel(sephirah);
-            // In vanilla LoR, floor E.G.O pages unlock starting at Floor Level 4+ (after Realization / higher floor quests)
-            if (floorLevel < 4) return result;
+            // In vanilla LoR (EmotionBattleTeamModel.UpdateCoin & CanUsingEgo),
+            // floor E.G.O pages ONLY unlock at Floor Level >= 6 (after clearing Floor Realization).
+            if (floorLevel < 6) return result;
 
             var rawList = egoList.GetDataList(sephirah);
             if (rawList == null || rawList.Count == 0) return result;
-
-            int maxUnlockedCount = Math.Max(1, Math.Min(rawList.Count, floorLevel));
 
             var pickedSet = GetOrCreateEgoSet(playerId);
             var candidates = new List<EmotionEgoXmlInfo>();
             var seenIds = new HashSet<int>();
 
-            for (int i = 0; i < rawList.Count && i < maxUnlockedCount; i++)
+            for (int i = 0; i < rawList.Count; i++)
             {
                 var ego = rawList[i];
                 if (ego == null || ego.CardId == null) continue;
@@ -480,14 +569,17 @@ namespace RuinaSimpleCoop.Features.EmotionEgo
         {
             if (CoopSessionState.Role != CoopRole.Host || _activeOfferBatch == null) return;
 
-            for (int i = 0; i < _activeOfferBatch.Offers.Count; i++)
+            int sessionId = _activeOfferBatch.SessionId;
+            var offersSnapshot = new List<PlayerEmotionOfferDto>(_activeOfferBatch.Offers);
+            for (int i = 0; i < offersSnapshot.Count; i++)
             {
-                var offer = _activeOfferBatch.Offers[i];
+                if (_activeOfferBatch == null || _activeOfferBatch.SessionId != sessionId) break;
+                var offer = offersSnapshot[i];
                 if (offer == null || HostSubmittedChoices.ContainsKey(offer.PlayerId)) continue;
                 int defaultTarget = offer.AliveUnitIndices.Count > 0 ? offer.AliveUnitIndices[0] : -1;
                 HostRecordChoice(new EmotionChoiceSubmitPacket
                 {
-                    SessionId = _activeOfferBatch.SessionId,
+                    SessionId = sessionId,
                     PlayerId = offer.PlayerId,
                     OptionIndex = 0,
                     TargetUnitIndex = defaultTarget
@@ -790,7 +882,46 @@ namespace RuinaSimpleCoop.Features.EmotionEgo
             {
                 if (!target.personalEgoDetail.ExistsCard(ego.CardId.id))
                 {
-                    target.personalEgoDetail.AddCard(ego.CardId);
+                    // Note: vanilla BattlePersonalEgoCardDetail.AddCard rejects Floor E.G.O cards because
+                    // it checks `if (!cardItem.IsPersonal()) return;`. Floor E.G.O cards have IsFloorEgo()==true
+                    // and IsPersonal()==false, so we construct & insert them directly into _cardsAll / _cardInHand
+                    // so the red E.G.O toggle button activates and BattlePersonalEgoCardDetail.AddEgoCoolTime works!
+                    var cardItem = ItemXmlDataList.instance?.GetCardItem(ego.CardId, false);
+                    if (cardItem != null)
+                    {
+                        if (cardItem.IsPersonal())
+                        {
+                            target.personalEgoDetail.AddCard(ego.CardId);
+                        }
+                        else if (PersonalEgoCardsAllRef != null && PersonalEgoCardInHandRef != null)
+                        {
+                            var card = BattleDiceCardModel.CreatePlayingCard(cardItem);
+                            if (card != null)
+                            {
+                                card.owner = target;
+                                try
+                                {
+                                    string skin = card.GetSkin();
+                                    if (!string.IsNullOrEmpty(skin)) Util.PreLoadPrefab("EGOs/[Prefab]" + skin);
+                                    string map = card.GetMap();
+                                    if (!string.IsNullOrEmpty(map)) Util.PreLoadPrefab("CreatureMaps/CreatureMap_" + map);
+                                }
+                                catch { }
+
+                                var cardsAll = PersonalEgoCardsAllRef(target.personalEgoDetail);
+                                var cardInHand = PersonalEgoCardInHandRef(target.personalEgoDetail);
+                                cardsAll?.Add(card);
+                                cardInHand?.Add(card);
+
+                                if (card.XmlData != null && card.XmlData.IsEgo())
+                                {
+                                    card.ResetCoolTime();
+                                    card.SetMaxCooltime();
+                                    card.SetCurrentCostMax();
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

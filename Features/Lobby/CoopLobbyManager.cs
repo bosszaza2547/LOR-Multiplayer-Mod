@@ -1005,6 +1005,27 @@ namespace RuinaSimpleCoop.Features.Lobby
                     break;
                 }
 
+                case PacketType.BattleActionQueueSync:
+                {
+                    var queuePkt = PacketSerializer.Deserialize<BattleActionQueueSyncPacket>(packet.JsonPayload);
+                    BattleActionQueueSyncService.ClientReceiveActionQueue(queuePkt);
+                    break;
+                }
+
+                case PacketType.BattleDiceRollStreamSync:
+                {
+                    var dicePkt = JsonUtility.FromJson<BattleDiceRollStreamSyncPacket>(packet.JsonPayload);
+                    BattleCombatDiceStreamService.ClientReceiveDiceRoll(dicePkt);
+                    break;
+                }
+
+                case PacketType.BattlePostActionSync:
+                {
+                    var postPkt = PacketSerializer.Deserialize<BattlePostActionSyncPacket>(packet.JsonPayload);
+                    BattlePostActionSyncService.ClientReceivePostAction(postPkt);
+                    break;
+                }
+
                 case PacketType.EmotionOfferBatch:
                 {
                     var batch = PacketSerializer.Deserialize<EmotionOfferBatchPacket>(packet.JsonPayload);

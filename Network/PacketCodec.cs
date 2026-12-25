@@ -51,6 +51,9 @@ namespace RuinaSimpleCoop.Network
         AppearanceSyncBroadcast = 50,
         BattleSymbolSyncRequest = 51,
         BattleSceneReady = 52,
+        BattleActionQueueSync = 53,
+        BattleDiceRollStreamSync = 54,
+        BattlePostActionSync = 55,
 
         // Phase 5: Per-Player Abnormality & E.G.O Selection
         EmotionOfferBatch = 60,

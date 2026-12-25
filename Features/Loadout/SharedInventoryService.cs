@@ -26,12 +26,19 @@ namespace RuinaSimpleCoop.Features.Loadout
 
         public static void FlushDeferredSnapshotIfReady()
         {
-            if (CoopSessionState.Role != CoopRole.Client || _deferredClientSnapshot == null) return;
+            if (CoopSessionState.Role != CoopRole.Client) return;
             if (FloorRosterService.IsModalEditorOpen()) return;
 
-            var pending = _deferredClientSnapshot;
-            _deferredClientSnapshot = null;
-            ApplySnapshotAndRefreshClient(pending);
+            if (_deferredClientSnapshot != null)
+            {
+                var pending = _deferredClientSnapshot;
+                _deferredClientSnapshot = null;
+                ApplySnapshotAndRefreshClient(pending);
+                LoadoutDeltaService.ClearPendingUiRefresh();
+                return;
+            }
+
+            LoadoutDeltaService.FlushPendingUiRefreshIfReady();
         }
 
         public static void HostBroadcastSnapshot(string notice, string targetConnectionId = null)
@@ -176,27 +183,19 @@ namespace RuinaSimpleCoop.Features.Loadout
                 SlotIndex = slotIdx
             };
 
-            var equippedBooks = book.GetEquipedBookList(origin: false);
-            if (equippedBooks != null)
+            // Capture pending popup edits from reservedData (originData is still the old state before Apply)
+            var equippedBooks = PassiveSuccessionHelper.GetPassiveSourceBooks(book, useReserved: true);
+            for (int i = 0; i < equippedBooks.Count; i++)
             {
-                for (int i = 0; i < equippedBooks.Count; i++)
-                {
-                    int instId = UnitOwnershipService.GetBookInstanceId(equippedBooks[i]);
-                    if (instId >= 0) pkt.EquippedPassiveBookInstanceIds.Add(instId);
-                }
+                int instId = UnitOwnershipService.GetBookInstanceId(equippedBooks[i]);
+                if (instId >= 0) pkt.EquippedPassiveBookInstanceIds.Add(instId);
             }
 
-            var passives = book.GetPassiveInfoList(onlyActivated: true);
-            if (passives != null)
+            var passives = PassiveSuccessionHelper.CaptureAttributedPassiveIds(book, useReserved: true);
+            for (int i = 0; i < passives.Count; i++)
             {
-                for (int i = 0; i < passives.Count; i++)
-                {
-                    if (passives[i] != null && passives[i].passive != null && passives[i].passive.id != null)
-                    {
-                        pkt.ActivatedPassiveIds.Add(passives[i].passive.id.id);
-                        pkt.ActivatedPassivePackageIds.Add(passives[i].passive.id.packageId ?? "");
-                    }
-                }
+                pkt.ActivatedPassiveIds.Add(passives[i].Id);
+                pkt.ActivatedPassivePackageIds.Add(passives[i].PackageId ?? "");
             }
 
             CoopLobbyManager.ClientSend(PacketType.PassiveSyncRequest, JsonUtility.ToJson(pkt));
@@ -410,31 +409,10 @@ namespace RuinaSimpleCoop.Features.Loadout
             try
             {
                 CoopSessionState.IsApplyingNetworkSync = true;
-                var targetBook = unit.bookItem;
-                targetBook.InitReservedDataForPassiveSuccession();
-                targetBook.ReleaseAllEquipedPassiveBooks(origin: false);
-
-                for (int i = 0; i < sourceBooks.Count; i++)
-                {
-                    targetBook.EquipGivePassiveBook(sourceBooks[i]);
-                }
-
-                if (req.ActivatedPassiveIds != null && req.ActivatedPassivePackageIds != null)
-                {
-                    var activatedList = new List<RuinaSimpleCoop.Config.LorIdDto>();
-                    int count = Math.Min(req.ActivatedPassiveIds.Count, req.ActivatedPassivePackageIds.Count);
-                    for (int i = 0; i < count; i++)
-                    {
-                        activatedList.Add(new RuinaSimpleCoop.Config.LorIdDto
-                        {
-                            Id = req.ActivatedPassiveIds[i],
-                            PackageId = req.ActivatedPassivePackageIds[i] ?? ""
-                        });
-                    }
-                    HostLobbyBackupService.ApplyPassiveFilterIfSpecified(targetBook, hasFilter: true, activatedList);
-                }
-
-                targetBook.ApplyPassiveSuccession();
+                var desiredPassives = PassiveSuccessionHelper.ConvertParallelListsToLorIds(
+                    req.ActivatedPassiveIds,
+                    req.ActivatedPassivePackageIds);
+                PassiveSuccessionHelper.ApplyPassives(unit.bookItem, sourceBooks, desiredPassives);
             }
             catch (Exception ex)
             {

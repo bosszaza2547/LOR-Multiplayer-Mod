@@ -150,6 +150,9 @@ namespace RuinaSimpleCoop.Features.BattleSync
 
             try
             {
+                // Runs as Postfix on SpeedDiceRule.Roll (BEFORE BattleUnitModel.RollSpeedDice applies
+                // breaked=0, Haste/Bind/Passive speed adders, vanilla breaked-first sorting, OnRollSpeedDice,
+                // and SetSpeedDicesAfterRoll). Preserves Yujin's broken speed die and all speed modifiers!
                 for (int i = 0; i < result.Count; i++)
                 {
                     var sd = result[i];
@@ -194,14 +197,29 @@ namespace RuinaSimpleCoop.Features.BattleSync
         [HarmonyPostfix]
         public static void BattleDiceBehavior_RollDice_Postfix(BattleDiceBehavior __instance)
         {
-            BattleDiceDeterminismService.ApplyDeterministicCombatRoll(__instance);
+            if (CoopSessionState.Role == CoopRole.Offline || !BattleTurnSyncService.IsBattleActive) return;
+
+            if (CoopSessionState.Role == CoopRole.Host)
+            {
+                BattleDiceDeterminismService.ApplyDeterministicCombatRoll(__instance);
+                BattleCombatDiceStreamService.HostRecordAndBroadcastRoll(__instance);
+                return;
+            }
+
+            if (CoopSessionState.Role == CoopRole.Client)
+            {
+                if (!BattleCombatDiceStreamService.ClientTryApplyHostRoll(__instance))
+                {
+                    BattleDiceDeterminismService.ApplyDeterministicCombatRoll(__instance);
+                }
+            }
         }
 
-        [HarmonyPatch(typeof(BattleUnitModel), nameof(BattleUnitModel.RollSpeedDice))]
+        [HarmonyPatch(typeof(SpeedDiceRule), nameof(SpeedDiceRule.Roll))]
         [HarmonyPostfix]
-        public static void BattleUnitModel_RollSpeedDice_Postfix(BattleUnitModel __instance, List<SpeedDice> __result)
+        public static void SpeedDiceRule_Roll_Postfix(BattleUnitModel unitModel, List<SpeedDice> __result)
         {
-            BattleDiceDeterminismService.ApplyDeterministicSpeedRoll(__instance, __result);
+            BattleDiceDeterminismService.ApplyDeterministicSpeedRoll(unitModel, __result);
         }
     }
 }

@@ -265,7 +265,7 @@ namespace RuinaSimpleCoop.Features.BattleSync
             {
                 if (IsActionAlreadyMatchingLocalState(actor, pkt))
                 {
-                    RefreshBattleTargetingUi();
+                    RefreshBattleTargetingUi(actor);
                     return;
                 }
             }
@@ -444,14 +444,14 @@ namespace RuinaSimpleCoop.Features.BattleSync
                         if (card == null) return false;
 
                         EquipSlotInternal(actor, pkt.SlotOrder, card, target, pkt.TargetSlotOrder);
-                        RefreshBattleTargetingUi();
+                        RefreshBattleTargetingUi(actor);
                         return true;
                     }
 
                     case BattleCardActionType.Unequip:
                     {
                         UnequipSlotInternal(actor, pkt.SlotOrder);
-                        RefreshBattleTargetingUi();
+                        RefreshBattleTargetingUi(actor);
                         return true;
                     }
 
@@ -466,7 +466,7 @@ namespace RuinaSimpleCoop.Features.BattleSync
                             var playing = cardAry[pkt.SlotOrder];
                             playing.target = newTarget;
                             playing.targetSlotOrder = pkt.TargetSlotOrder;
-                            RefreshBattleTargetingUi();
+                            RefreshBattleTargetingUi(actor);
                             return true;
                         }
                         return false;
@@ -492,6 +492,17 @@ namespace RuinaSimpleCoop.Features.BattleSync
             BattleUnitModel target,
             int targetSlot)
         {
+            if (IsApplyingRemoteCardAction && actor != null && card != null && actor.cardSlotDetail != null)
+            {
+                // Host already validated PlayPoint authoritatively; ensure Client never rejects a
+                // synced card with "Error Spending Card Cost" due to minor local PlayPoint drift.
+                int neededCost = card.GetCost();
+                if (neededCost > 0 && actor.cardSlotDetail.PlayPoint < neededCost)
+                {
+                    actor.cardSlotDetail.SetPlayPoint(neededCost);
+                }
+            }
+
             int prevOrder = actor.cardOrder;
             actor.cardOrder = slotOrder;
             actor.cardSlotDetail.AddCard(card, target, targetSlot, isEnemyAuto: false);
@@ -542,7 +553,7 @@ namespace RuinaSimpleCoop.Features.BattleSync
             catch { }
         }
 
-        public static void RefreshBattleTargetingUi()
+        public static void RefreshBattleTargetingUi(BattleUnitModel affectedActor = null)
         {
             try
             {
@@ -554,9 +565,17 @@ namespace RuinaSimpleCoop.Features.BattleSync
                     bmUi.ui_TargetArrow.UpdateTargetList();
                 }
 
-                if (bmUi.ui_unitCardsInHand != null && bmUi.ui_unitCardsInHand.IsActivated())
+                // Never call UpdateCardList() when another player's unit changed, or while the local player
+                // is actively targeting with a selected card — UpdateCardList() calls SetSelectedCardUI(null)
+                // and cancels the local player's card selection!
+                var handUi = bmUi.ui_unitCardsInHand;
+                if (handUi != null && handUi.IsActivated())
                 {
-                    bmUi.ui_unitCardsInHand.UpdateCardList();
+                    bool actorMatchesSelected = affectedActor == null || ReferenceEquals(handUi.SelectedModel, affectedActor);
+                    if (actorMatchesSelected && !handUi.IsCardSelected())
+                    {
+                        handUi.UpdateCardList();
+                    }
                 }
             }
             catch (Exception ex)

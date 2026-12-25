@@ -127,6 +127,7 @@ namespace RuinaSimpleCoop.Network.Packets
         public int StageId;
         public string StagePackageId;
         public int Sephirah;
+        public int CurrentWaveIndex = -1;
         public bool IsCreatureBattle;
         public bool IsStoryLocked;
         public bool ClientIsSpectator;

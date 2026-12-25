@@ -18,6 +18,13 @@ namespace RuinaSimpleCoop.Features.BattleSync
         private static readonly Queue<BattleTurnStartSyncPacket> PendingTurnStarts = new Queue<BattleTurnStartSyncPacket>();
         private static readonly Queue<BattleRollDiceSyncPacket> PendingRollActions = new Queue<BattleRollDiceSyncPacket>();
         private static readonly HashSet<string> HostReadyScenePlayers = new HashSet<string>();
+        private static int _lastDismissedFinalUiSessionId = -1;
+        private static bool _pendingVictoryDismiss;
+        private static int _pendingVictoryDismissSessionId;
+        private static readonly HarmonyLib.AccessTools.FieldRef<BattleFinalEndUI, BattleFinalEndUI.AfterAnimEvent> FinalEndFuncRef =
+            HarmonyLib.AccessTools.FieldRefAccess<BattleFinalEndUI, BattleFinalEndUI.AfterAnimEvent>("_endFunc");
+        private static readonly System.Reflection.FieldInfo FinalEndAnimatorField =
+            HarmonyLib.AccessTools.Field(typeof(BattleFinalEndUI), "_animator");
         private static bool _isBattleSceneActive;
         private static int _activeBattleSessionId;
         private static float _hostSceneBarrierStartedAt;
@@ -43,10 +50,16 @@ namespace RuinaSimpleCoop.Features.BattleSync
             HostReadyScenePlayers.Clear();
             _isBattleSceneActive = false;
             _activeBattleSessionId = 0;
+            _lastDismissedFinalUiSessionId = -1;
+            _pendingVictoryDismiss = false;
+            _pendingVictoryDismissSessionId = 0;
             _hostSceneBarrierStartedAt = 0f;
             _hostSceneBarrierForced = false;
             _pendingHostPostBattleRestore = false;
             BattleRoundStateSyncService.Reset();
+            BattleActionQueueSyncService.Reset();
+            BattleCombatDiceStreamService.Reset();
+            BattlePostActionSyncService.Reset();
             BattleCardSyncService.ClearPendingCardActions();
             BattleDiceDeterminismService.Reset();
             PerPlayerEmotionService.Reset();
@@ -66,8 +79,20 @@ namespace RuinaSimpleCoop.Features.BattleSync
             _hostSceneBarrierForced = false;
             HostReadyScenePlayers.Clear();
 
-            // Discard only stale turn starts from older battle sessions
+            // Guarantee previous Act's Victory/Defeat curtain banner is never left visible in the new Act
+            ForceHideVictoryBannerIfVisible();
+            if (_pendingVictoryDismiss && _pendingVictoryDismissSessionId < _activeBattleSessionId)
+            {
+                _pendingVictoryDismiss = false;
+            }
+
+            // Discard only stale turn starts & round states from older battle sessions
             PruneTurnStarts(_activeBattleSessionId);
+            BattleRoundStateSyncService.PruneOlderSessions(_activeBattleSessionId);
+            int keepFromPrev = _activeBattleSessionId > 0 ? _activeBattleSessionId - 1 : int.MaxValue;
+            BattleActionQueueSyncService.Reset(preserveAfterSessionId: keepFromPrev);
+            BattleCombatDiceStreamService.Reset(preserveAfterSessionId: keepFromPrev);
+            BattlePostActionSyncService.Reset(preserveAfterSessionId: keepFromPrev);
             BattleDiceDeterminismService.Reset();
             PerPlayerEmotionService.OnBattleStarted();
 
@@ -137,6 +162,9 @@ namespace RuinaSimpleCoop.Features.BattleSync
             {
                 PendingTurnStarts.Dequeue();
             }
+            BattleActionQueueSyncService.OnRoundStarted(roundTurn);
+            BattleCombatDiceStreamService.OnRoundStarted(roundTurn);
+            BattlePostActionSyncService.OnRoundStarted(roundTurn);
             ResetAllBattleReadyFlags(broadcast: CoopSessionState.Role == CoopRole.Host);
         }
 
@@ -153,6 +181,9 @@ namespace RuinaSimpleCoop.Features.BattleSync
             PruneRollActions(endedSessionId + 1);
             BattleRngAndSpeedService.Reset(preserveAfterSessionId: endedSessionId);
             BattleRoundStateSyncService.Reset(preserveAfterSessionId: endedSessionId);
+            BattleActionQueueSyncService.Reset(preserveAfterSessionId: endedSessionId);
+            BattleCombatDiceStreamService.Reset(preserveAfterSessionId: endedSessionId);
+            BattlePostActionSyncService.Reset(preserveAfterSessionId: endedSessionId);
             BattleDiceDeterminismService.Reset();
             PerPlayerEmotionService.Reset();
             ResetAllBattleReadyFlags(broadcast: false);
@@ -315,6 +346,23 @@ namespace RuinaSimpleCoop.Features.BattleSync
         public static void ClientReceiveRollDiceAction(BattleRollDiceSyncPacket pkt)
         {
             if (CoopSessionState.Role != CoopRole.Client || pkt == null) return;
+
+            // Action 2 (Host dismissed Victory/Defeat banner) is handled independently of
+            // PendingRollActions so EndBattle cleanup / RoundTurn / StageState never drops it!
+            if (pkt.Action == 2)
+            {
+                _pendingVictoryDismiss = true;
+                if (pkt.BattleSessionId > _pendingVictoryDismissSessionId)
+                {
+                    _pendingVictoryDismissSessionId = pkt.BattleSessionId;
+                }
+                if (TryDismissVictoryBannerOnClient())
+                {
+                    _pendingVictoryDismiss = false;
+                }
+                return;
+            }
+
             PendingRollActions.Enqueue(pkt);
             TryApplyPendingRollActionOnClient();
         }
@@ -343,6 +391,10 @@ namespace RuinaSimpleCoop.Features.BattleSync
         public static void TickClient()
         {
             if (CoopSessionState.Role != CoopRole.Client) return;
+            if (_pendingVictoryDismiss && TryDismissVictoryBannerOnClient())
+            {
+                _pendingVictoryDismiss = false;
+            }
             BattleRoundStateSyncService.TickClient();
             BattleCardSyncService.FlushPendingClientCardActions();
             if (PendingRollActions.Count > 0)
@@ -352,6 +404,72 @@ namespace RuinaSimpleCoop.Features.BattleSync
             if (PendingTurnStarts.Count > 0)
             {
                 TryApplyPendingTurnStartOnClient();
+            }
+        }
+
+        public static void ForceHideVictoryBannerIfVisible()
+        {
+            try
+            {
+                var ui = BattleManagerUI.Instance;
+                var finalUi = ui?.ui_unitListInfoSummary?.battleFinalEndUI;
+                if (finalUi == null) return;
+
+                var anim = FinalEndAnimatorField != null ? FinalEndAnimatorField.GetValue(finalUi) as Component : null;
+                if (anim != null && anim.gameObject.activeSelf)
+                {
+                    anim.gameObject.SetActive(false);
+                }
+                finalUi.OnDisableUI();
+                if (FinalEndFuncRef != null) FinalEndFuncRef(finalUi) = null;
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// Dismisses the in-battle Victory / Defeat curtain banner (BattleFinalEndUI) on Client
+        /// when Host has already moved past it or started the next stage.
+        /// Uses vanilla's own OnSubmit() callback ONCE per battle session so Act 1 -> Act 2
+        /// transitions cleanly without leaving the banner stuck on screen.
+        /// </summary>
+        public static bool TryDismissVictoryBannerOnClient()
+        {
+            if (CoopSessionState.Role != CoopRole.Client) return false;
+            if (_lastDismissedFinalUiSessionId == _activeBattleSessionId && _activeBattleSessionId > 0) return false;
+
+            var ui = BattleManagerUI.Instance;
+            if (ui == null) return false;
+
+            var finalUi = ui.ui_unitListInfoSummary != null ? ui.ui_unitListInfoSummary.battleFinalEndUI : null;
+            if (finalUi == null) return false;
+
+            var anim = FinalEndAnimatorField != null ? FinalEndAnimatorField.GetValue(finalUi) as Component : null;
+            bool bannerVisible = anim != null
+                ? anim.gameObject.activeInHierarchy
+                : finalUi.gameObject.activeInHierarchy;
+            if (!bannerVisible) return false;
+
+            // Only submit once EndFinalBattle() has wired _endFunc so we never fire prematurely
+            var endFunc = FinalEndFuncRef != null ? FinalEndFuncRef(finalUi) : null;
+            if (endFunc == null) return false;
+
+            try
+            {
+                _lastDismissedFinalUiSessionId = _activeBattleSessionId;
+                _pendingVictoryDismiss = false;
+                finalUi.OnSubmit();
+                if (FinalEndFuncRef != null) FinalEndFuncRef(finalUi) = null;
+                if (anim != null && anim.gameObject.activeSelf)
+                {
+                    anim.gameObject.SetActive(false);
+                }
+                finalUi.OnDisableUI();
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[RuinaSimpleCoop] TryDismissVictoryBannerOnClient warning: {ex.Message}");
+                return false;
             }
         }
 
@@ -370,6 +488,18 @@ namespace RuinaSimpleCoop.Features.BattleSync
                 {
                     PendingRollActions.Dequeue();
                     continue;
+                }
+
+                // Action 2: Host dismissed Victory / Defeat curtain banner (BattleFinalEndUI)
+                if (pkt.Action == 2)
+                {
+                    if (TryDismissVictoryBannerOnClient())
+                    {
+                        PendingRollActions.Dequeue();
+                        continue;
+                    }
+                    // Wait until Client reaches EndBattle / Victory banner
+                    return;
                 }
 
                 // Wait until Client reaches the same round
@@ -393,8 +523,10 @@ namespace RuinaSimpleCoop.Features.BattleSync
                         continue;
                     }
                 }
-                // StopSpeedDiceRoll (Action 0) only executes in RoundStartPhase_System (1).
-                // If Client is still in RoundStartPhase_UI (0), skip the intro UI first so next tick rolls dice immediately.
+                // StopSpeedDiceRoll (Action 0) only executes in RoundStartPhase_System (1) AFTER
+                // RoundStartPhase_System has actually run (consumed RoundSeed & initialized speed dice).
+                // If Client is still in RoundStartPhase_UI (0), skip intro UI first and keep Action 0 queued.
+                // If Client is in RoundStartPhase_System (1) but hasn't run RoundStartPhase_System yet, wait!
                 else if (pkt.Action == 0)
                 {
                     if (stage.Phase == StageController.StagePhase.RoundStartPhase_UI)
@@ -406,6 +538,11 @@ namespace RuinaSimpleCoop.Features.BattleSync
                         }
                         catch { }
                         finally { IsApplyingRollSync = false; }
+                        return;
+                    }
+
+                    if (!BattlePhasePatches.HasClientRunRoundStartSystem(stage.RoundTurn))
+                    {
                         return;
                     }
                 }
@@ -432,6 +569,38 @@ namespace RuinaSimpleCoop.Features.BattleSync
                 {
                     IsApplyingRollSync = false;
                 }
+            }
+        }
+
+        /// <summary>
+        /// Bulletproof catch-up called when Host's BattleRoundStateSync for the current round
+        /// has already arrived (meaning Host already rolled speed dice and entered CardSelection),
+        /// ensuring Client never gets stuck waiting to roll speed dice.
+        /// </summary>
+        public static void ClientTryAutoAdvanceRollPhase(StageController stage)
+        {
+            if (CoopSessionState.Role != CoopRole.Client || stage == null) return;
+
+            if (stage.Phase == StageController.StagePhase.RoundStartPhase_UI)
+            {
+                try
+                {
+                    IsApplyingRollSync = true;
+                    stage.SkipRoundStartUI();
+                }
+                catch { }
+                finally { IsApplyingRollSync = false; }
+            }
+            else if (stage.Phase == StageController.StagePhase.RoundStartPhase_System &&
+                     BattlePhasePatches.HasClientRunRoundStartSystem(stage.RoundTurn))
+            {
+                try
+                {
+                    IsApplyingRollSync = true;
+                    stage.StopSpeedDiceRoll();
+                }
+                catch { }
+                finally { IsApplyingRollSync = false; }
             }
         }
 
@@ -467,6 +636,7 @@ namespace RuinaSimpleCoop.Features.BattleSync
             }
             if (stage.Phase == StageController.StagePhase.RoundStartPhase_System)
             {
+                if (!BattlePhasePatches.HasClientRunRoundStartSystem(stage.RoundTurn)) return;
                 try
                 {
                     IsApplyingRollSync = true;
@@ -522,7 +692,7 @@ namespace RuinaSimpleCoop.Features.BattleSync
 
             try
             {
-                StageController.Instance?.CompleteApplyingLibrarianCardPhase(false);
+                StageController.Instance?.CompleteApplyingLibrarianCardPhase(true);
             }
             catch (Exception ex)
             {

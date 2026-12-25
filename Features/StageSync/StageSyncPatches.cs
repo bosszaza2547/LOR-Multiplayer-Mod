@@ -224,7 +224,9 @@ namespace RuinaSimpleCoop.Features.StageSync
         [HarmonyPatch("StartBattle")]
         private static bool StartBattle_Prefix()
         {
-            if (CoopSessionState.Role == CoopRole.Client && !CoopSessionState.IsApplyingNetworkSync)
+            if (CoopSessionState.Role == CoopRole.Client &&
+                !CoopSessionState.IsApplyingNetworkSync &&
+                !StageSyncService.IsClientAuthorizedToStartBattle)
             {
                 CoopSessionState.StatusMessage = "Only Host can start the battle.";
                 return false;

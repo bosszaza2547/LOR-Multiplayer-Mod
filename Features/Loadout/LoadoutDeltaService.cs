@@ -24,6 +24,30 @@ namespace RuinaSimpleCoop.Features.Loadout
             AccessTools.FieldRefAccess<UnitDataModel, BookModel>("_CustomBookItem");
 
         private static float _lastSnapshotFallbackRequestAt = -10f;
+        private static bool _pendingDeltaUiRefresh;
+        private static bool _pendingDeltaReloadPortrait;
+
+        public static void ClearPendingUiRefresh()
+        {
+            _pendingDeltaUiRefresh = false;
+            _pendingDeltaReloadPortrait = false;
+        }
+
+        public static void FlushPendingUiRefreshIfReady()
+        {
+            if (!_pendingDeltaUiRefresh) return;
+            if (FloorRosterService.IsModalEditorOpen()) return;
+
+            bool reloadPortrait = _pendingDeltaReloadPortrait;
+            _pendingDeltaUiRefresh = false;
+            _pendingDeltaReloadPortrait = false;
+
+            if (reloadPortrait)
+            {
+                UnitOwnershipService.ApplyOwnerNameTags();
+            }
+            FloorRosterService.RefreshActiveRosterUi(reloadPortraits: reloadPortrait);
+        }
 
         // ------------------------------------------------------------------
         // Host Delta Broadcasters
@@ -100,27 +124,18 @@ namespace RuinaSimpleCoop.Features.Loadout
                 Notice = notice ?? ""
             };
 
-            var equippedBooks = book.GetEquipedBookList(origin: false);
-            if (equippedBooks != null)
+            var equippedBooks = PassiveSuccessionHelper.GetPassiveSourceBooks(book, useReserved: false);
+            for (int i = 0; i < equippedBooks.Count; i++)
             {
-                for (int i = 0; i < equippedBooks.Count; i++)
-                {
-                    int instId = UnitOwnershipService.GetBookInstanceId(equippedBooks[i]);
-                    if (instId >= 0) pkt.EquippedPassiveBookInstanceIds.Add(instId);
-                }
+                int instId = UnitOwnershipService.GetBookInstanceId(equippedBooks[i]);
+                if (instId >= 0) pkt.EquippedPassiveBookInstanceIds.Add(instId);
             }
 
-            var passives = book.GetPassiveInfoList(onlyActivated: true);
-            if (passives != null)
+            var passives = PassiveSuccessionHelper.CaptureAttributedPassiveIds(book, useReserved: false);
+            for (int i = 0; i < passives.Count; i++)
             {
-                for (int i = 0; i < passives.Count; i++)
-                {
-                    if (passives[i]?.passive?.id != null)
-                    {
-                        pkt.ActivatedPassiveIds.Add(passives[i].passive.id.id);
-                        pkt.ActivatedPassivePackageIds.Add(passives[i].passive.id.packageId ?? "");
-                    }
-                }
+                pkt.ActivatedPassiveIds.Add(passives[i].Id);
+                pkt.ActivatedPassivePackageIds.Add(passives[i].PackageId ?? "");
             }
 
             Broadcast(pkt);
@@ -276,8 +291,7 @@ namespace RuinaSimpleCoop.Features.Loadout
                         }
 
                         var targetBook = affectedUnit.bookItem;
-                        targetBook.InitReservedDataForPassiveSuccession();
-                        targetBook.ReleaseAllEquipedPassiveBooks(origin: false);
+                        var sourceBooks = new List<BookModel>();
 
                         if (pkt.EquippedPassiveBookInstanceIds != null && BookInventoryModel.Instance != null)
                         {
@@ -289,24 +303,16 @@ namespace RuinaSimpleCoop.Features.Loadout
                                     needFallbackSnapshot = true;
                                     break;
                                 }
-                                targetBook.EquipGivePassiveBook(pBook);
+                                sourceBooks.Add(pBook);
                             }
                         }
 
-                        if (!needFallbackSnapshot && pkt.ActivatedPassiveIds != null && pkt.ActivatedPassivePackageIds != null)
+                        if (!needFallbackSnapshot)
                         {
-                            var activated = new List<LorIdDto>();
-                            int count = Math.Min(pkt.ActivatedPassiveIds.Count, pkt.ActivatedPassivePackageIds.Count);
-                            for (int i = 0; i < count; i++)
-                            {
-                                activated.Add(new LorIdDto
-                                {
-                                    Id = pkt.ActivatedPassiveIds[i],
-                                    PackageId = pkt.ActivatedPassivePackageIds[i] ?? ""
-                                });
-                            }
-                            HostLobbyBackupService.ApplyPassiveFilterIfSpecified(targetBook, hasFilter: true, activated);
-                            targetBook.ApplyPassiveSuccession();
+                            var desiredPassives = PassiveSuccessionHelper.ConvertParallelListsToLorIds(
+                                pkt.ActivatedPassiveIds,
+                                pkt.ActivatedPassivePackageIds);
+                            PassiveSuccessionHelper.ApplyPassives(targetBook, sourceBooks, desiredPassives);
                         }
                         break;
                     }
@@ -422,6 +428,11 @@ namespace RuinaSimpleCoop.Features.Loadout
                 FloorRosterService.RefreshActiveRosterUi(
                     reloadPortraits: reloadPortrait,
                     singlePortraitUnit: reloadPortrait ? affectedUnit : null);
+            }
+            else
+            {
+                _pendingDeltaUiRefresh = true;
+                if (reloadPortrait) _pendingDeltaReloadPortrait = true;
             }
         }
 

@@ -23,10 +23,18 @@ namespace RuinaSimpleCoop.Features.StageSync
         private static StageStartBattleSyncPacket _pendingClientStartBattle;
         private static float _pendingStartBattleReceivedAt;
         private static float _nextPendingStartAttemptAt;
+        private static float _clientAuthorizedStartUntil = -10f;
         private static bool _pendingStartBattlePrepared;
         private static int _lastEnteredBattleSessionId;
         public static int CurrentBattleSessionId { get; private set; }
         public static bool IsCurrentStageStoryLocked { get; private set; }
+
+        /// <summary>
+        /// True while Client has been authorized by Host's StageStartBattleSync to transition
+        /// through UIBgScreenChangeAnim.StartBg -> async UIController.StartBattle().
+        /// </summary>
+        public static bool IsClientAuthorizedToStartBattle =>
+            _pendingClientStartBattle != null || Time.realtimeSinceStartup <= _clientAuthorizedStartUntil;
 
         public static void ResetSessionIds()
         {
@@ -34,6 +42,7 @@ namespace RuinaSimpleCoop.Features.StageSync
             _lastEnteredBattleSessionId = 0;
             _pendingClientStartBattle = null;
             _pendingStartBattlePrepared = false;
+            _clientAuthorizedStartUntil = -10f;
         }
 
         public static bool IsStoryLockedStage(StageClassInfo stageInfo)
@@ -168,12 +177,23 @@ namespace RuinaSimpleCoop.Features.StageSync
 
             CurrentBattleSessionId++;
 
+            int currentWaveIdx = -1;
+            if (stageModel?.waveList != null)
+            {
+                var frontWave = stageModel.GetFrontAvailableWave();
+                if (frontWave != null)
+                {
+                    currentWaveIdx = stageModel.waveList.IndexOf(frontWave);
+                }
+            }
+
             var pkt = new StageStartBattleSyncPacket
             {
                 BattleSessionId = CurrentBattleSessionId,
                 StageId = stageInfo != null && stageInfo.id != null ? stageInfo.id.id : -1,
                 StagePackageId = stageInfo != null && stageInfo.id != null ? (stageInfo.id.packageId ?? "") : "",
                 Sephirah = (int)sep,
+                CurrentWaveIndex = currentWaveIdx,
                 IsCreatureBattle = isCreature,
                 IsStoryLocked = storyLocked,
                 ClientIsSpectator = storyLocked,
@@ -605,7 +625,8 @@ namespace RuinaSimpleCoop.Features.StageSync
                 }
 
                 // Client is still finishing the PREVIOUS battle (e.g. Victory banner / EndBattlePhase).
-                // NEVER drop _pendingClientStartBattle — wait patiently for the old battle scene to close!
+                // Auto-dismiss the Victory/Defeat banner if visible so Client exits cleanly and follows Host!
+                RuinaSimpleCoop.Features.BattleSync.BattleTurnSyncService.TryDismissVictoryBannerOnClient();
                 return;
             }
 
@@ -624,8 +645,8 @@ namespace RuinaSimpleCoop.Features.StageSync
             // If Client is still on the BattleResult (Victory/Defeat summary) screen while Host has
             // already started the next Act/stage, auto-close BattleResult so Client can follow immediately.
             var resultPanel = uiCtrl.GetUIPanel(global::UI.UIPanelType.BattleResult) as global::UI.UIBattleResultPanel;
-            if ((uiCtrl.CurrentUIPhase == global::UI.UIPhase.BattleResult) ||
-                (resultPanel != null && resultPanel.gameObject.activeInHierarchy))
+            if (uiCtrl.CurrentUIPhase == global::UI.UIPhase.BattleResult ||
+                (resultPanel != null && resultPanel.IsActivated))
             {
                 if (now >= _nextPendingStartAttemptAt)
                 {
@@ -690,7 +711,8 @@ namespace RuinaSimpleCoop.Features.StageSync
             }
 
             var battleSetting = uiCtrl.GetUIPanel(global::UI.UIPanelType.BattleSetting) as global::UI.UIBattleSettingPanel;
-            bool battleSettingReady = battleSetting != null && battleSetting.gameObject.activeInHierarchy;
+            bool battleSettingReady = battleSetting != null &&
+                (battleSetting.IsActivated || uiCtrl.CurrentUIPhase == global::UI.UIPhase.BattleSetting);
 
             // Wait for PrepareBattle's curtain/fade transition to activate UIBattleSettingPanel
             // (up to 3.0s before falling back to direct OnClickGameStart).
@@ -703,7 +725,10 @@ namespace RuinaSimpleCoop.Features.StageSync
             {
                 return;
             }
-            _nextPendingStartAttemptAt = now + 0.5f;
+            // Give UIBgScreenChangeAnim.StartBg (~1s curtain animation) enough time to finish
+            // and invoke async UIController.StartBattle() without restarting the animation mid-way.
+            _nextPendingStartAttemptAt = now + 2.5f;
+            _clientAuthorizedStartUntil = now + 10.0f;
 
             try
             {
@@ -719,6 +744,21 @@ namespace RuinaSimpleCoop.Features.StageSync
                 if (CoopSessionState.Config != null && CoopSessionState.Config.RosterOverrideEnabled)
                 {
                     RuinaSimpleCoop.Features.Roster.FloorRosterService.ApplyToAllOpenedFloors(CoopSessionState.GetDesiredUnitCount());
+                }
+
+                // Ensure Client's StageModel is on the exact same Act/Wave as Host (e.g. Act 2 Lulu, not Act 1)
+                var clientStageModel = StageController.Instance?.GetStageModel();
+                if (pkt.CurrentWaveIndex > 0 && clientStageModel?.waveList != null)
+                {
+                    int limit = Math.Min(pkt.CurrentWaveIndex, clientStageModel.waveList.Count);
+                    for (int w = 0; w < limit; w++)
+                    {
+                        var wave = clientStageModel.waveList[w];
+                        if (wave != null && !wave.IsUnavailable())
+                        {
+                            wave.Defeat();
+                        }
+                    }
                 }
 
                 _lastEnteredBattleSessionId = pkt.BattleSessionId;

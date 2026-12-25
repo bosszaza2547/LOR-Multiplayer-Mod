@@ -28,9 +28,28 @@ namespace RuinaSimpleCoop.Features.BattleSync
         private static readonly Queue<BattleRoundStateSyncPacket> PendingRoundStates =
             new Queue<BattleRoundStateSyncPacket>();
         private static int _lastHostBroadcastRound = -1;
+        private static int _lastHostPreRollRound = -1;
         private static int _lastClientAppliedRound = -1;
 
         public static bool HasPendingRoundState => PendingRoundStates.Count > 0;
+
+        public static void PruneOlderSessions(int minSessionIdToKeep)
+        {
+            if (PendingRoundStates.Count == 0) return;
+            var kept = new List<BattleRoundStateSyncPacket>();
+            while (PendingRoundStates.Count > 0)
+            {
+                var item = PendingRoundStates.Dequeue();
+                if (item != null && (item.BattleSessionId >= minSessionIdToKeep || item.BattleSessionId <= 0))
+                {
+                    kept.Add(item);
+                }
+            }
+            for (int i = 0; i < kept.Count; i++) PendingRoundStates.Enqueue(kept[i]);
+            _lastHostBroadcastRound = -1;
+            _lastHostPreRollRound = -1;
+            _lastClientAppliedRound = -1;
+        }
 
         public static void Reset(int preserveAfterSessionId = int.MaxValue)
         {
@@ -53,7 +72,32 @@ namespace RuinaSimpleCoop.Features.BattleSync
             }
 
             _lastHostBroadcastRound = -1;
+            _lastHostPreRollRound = -1;
             _lastClientAppliedRound = -1;
+        }
+
+        public static void HostBroadcastPreRollStats()
+        {
+            if (CoopSessionState.Role != CoopRole.Host) return;
+            var stage = StageController.Instance;
+            var bom = BattleObjectManager.instance;
+            if (stage == null || bom == null) return;
+
+            int round = stage.RoundTurn;
+            if (_lastHostPreRollRound == round) return;
+            _lastHostPreRollRound = round;
+
+            var pkt = new BattleRoundStateSyncPacket
+            {
+                BattleSessionId = StageSync.StageSyncService.CurrentBattleSessionId,
+                RoundTurn = round,
+                IsPreRollStatSync = true
+            };
+
+            CaptureFactionUnits(bom, Faction.Player, pkt, includeHand: false);
+            CaptureFactionUnits(bom, Faction.Enemy, pkt, includeHand: false);
+
+            CoopLobbyManager.HostBroadcast(PacketType.BattleRoundStateSync, PacketSerializer.Serialize(pkt));
         }
 
         public static void HostCaptureAndBroadcastRoundState()
@@ -125,10 +169,13 @@ namespace RuinaSimpleCoop.Features.BattleSync
             var bom = BattleObjectManager.instance;
             if (stage == null || bom == null || stage.State != StageController.StageState.Battle) return;
 
+            int activeSessionId = StageSync.StageSyncService.CurrentBattleSessionId;
             while (PendingRoundStates.Count > 0)
             {
                 var pkt = PendingRoundStates.Peek();
-                if (pkt.RoundTurn < stage.RoundTurn)
+                if (pkt == null ||
+                    (activeSessionId > 0 && pkt.BattleSessionId > 0 && pkt.BattleSessionId < activeSessionId) ||
+                    pkt.RoundTurn < stage.RoundTurn)
                 {
                     PendingRoundStates.Dequeue();
                     continue;
@@ -136,21 +183,55 @@ namespace RuinaSimpleCoop.Features.BattleSync
 
                 if (stage.RoundTurn < pkt.RoundTurn) return;
 
-                // Apply once Client reaches ApplyLibrarianCardPhase (after local draw/roll/enemy-apply finished)
-                if (stage.Phase != StageController.StagePhase.ApplyLibrarianCardPhase) return;
+                // Pre-roll stat sync: reconcile HP/Stagger/Light/Emotion/Dead/Buffs immediately
+                // at RoundStartPhase_System (before Host rolls speed dice) without advancing phase.
+                if (pkt.IsPreRollStatSync)
+                {
+                    if (stage.Phase != StageController.StagePhase.RoundStartPhase_UI &&
+                        stage.Phase != StageController.StagePhase.RoundStartPhase_System &&
+                        stage.Phase != StageController.StagePhase.ApplyLibrarianCardPhase)
+                    {
+                        return;
+                    }
+
+                    PendingRoundStates.Dequeue();
+                    try
+                    {
+                        ApplyUnitStates(bom, pkt.Units, statsOnly: true);
+                    }
+                    catch (Exception ex)
+                    {
+                        Debug.LogWarning($"[RuinaSimpleCoop] PreRollStatSync warning: {ex.Message}");
+                    }
+                    continue;
+                }
+
+                // If Host already sent a full round state for this round, Host has already rolled Speed Dice
+                // and entered ApplyLibrarianCardPhase. Auto-advance Client if Client is still stuck before CardSelection!
+                if (stage.Phase != StageController.StagePhase.ApplyLibrarianCardPhase)
+                {
+                    if (!pkt.IsMidRoundHandRefresh)
+                    {
+                        BattleTurnSyncService.ClientTryAutoAdvanceRollPhase(stage);
+                    }
+                    return;
+                }
 
                 PendingRoundStates.Dequeue();
                 if (pkt.IsMidRoundHandRefresh)
                 {
                     try
                     {
-                        ApplyMidRoundHandOnly(bom, pkt.Units);
+                        var changedUnits = ApplyMidRoundHandOnly(bom, pkt.Units);
                         var handUi = BattleManagerUI.Instance != null ? BattleManagerUI.Instance.ui_unitCardsInHand : null;
-                        if (handUi != null && handUi.SelectedModel != null)
+                        if (handUi != null && handUi.SelectedModel != null && changedUnits.Contains(handUi.SelectedModel) && !handUi.IsCardSelected())
                         {
                             handUi.UpdateCardList();
                         }
-                        BattleCardSyncService.RefreshBattleTargetingUi();
+                        if (BattleManagerUI.Instance != null && BattleManagerUI.Instance.ui_TargetArrow != null)
+                        {
+                            BattleManagerUI.Instance.ui_TargetArrow.UpdateTargetList();
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -280,9 +361,10 @@ namespace RuinaSimpleCoop.Features.BattleSync
             }
         }
 
-        private static void ApplyMidRoundHandOnly(BattleObjectManager bom, List<UnitRoundStateDto> units)
+        private static HashSet<BattleUnitModel> ApplyMidRoundHandOnly(BattleObjectManager bom, List<UnitRoundStateDto> units)
         {
-            if (units == null) return;
+            var changed = new HashSet<BattleUnitModel>();
+            if (units == null) return changed;
 
             for (int i = 0; i < units.Count; i++)
             {
@@ -293,12 +375,35 @@ namespace RuinaSimpleCoop.Features.BattleSync
 
                 if (dto.HandCardIds != null && dto.HandCardIds.Count > 0)
                 {
-                    ReconcileHandCards(unit, dto.HandCardIds, dto.HandCardPackageIds);
+                    if (!HandMatchesDesired(unit, dto.HandCardIds, dto.HandCardPackageIds))
+                    {
+                        ReconcileHandCards(unit, dto.HandCardIds, dto.HandCardPackageIds);
+                        changed.Add(unit);
+                    }
                 }
             }
+            return changed;
         }
 
-        private static void ApplyUnitStates(BattleObjectManager bom, List<UnitRoundStateDto> units)
+        private static bool HandMatchesDesired(BattleUnitModel unit, List<int> desiredIds, List<string> desiredPackages)
+        {
+            var hand = unit?.allyCardDetail?.GetHand();
+            if (hand == null || desiredIds == null) return false;
+            if (hand.Count != desiredIds.Count) return false;
+
+            for (int i = 0; i < hand.Count; i++)
+            {
+                var cid = hand[i] != null ? hand[i].GetID() : null;
+                string pkg = desiredPackages != null && i < desiredPackages.Count ? (desiredPackages[i] ?? "") : "";
+                if (cid == null || cid.id != desiredIds[i] || !string.Equals(cid.packageId ?? "", pkg, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static void ApplyUnitStates(BattleObjectManager bom, List<UnitRoundStateDto> units, bool statsOnly = false)
         {
             if (units == null) return;
 
@@ -313,7 +418,23 @@ namespace RuinaSimpleCoop.Features.BattleSync
                 {
                     if (dto.IsDead && !unit.IsDead())
                     {
-                        unit.Die();
+                        try
+                        {
+                            if (unit.cardSlotDetail?.cardAry != null)
+                            {
+                                for (int s = 0; s < unit.cardSlotDetail.cardAry.Count; s++)
+                                {
+                                    unit.cardSlotDetail.cardAry[s] = null;
+                                }
+                            }
+                            unit.SetHp(0);
+                            unit.Die();
+                            unit.view?.EnableView(false);
+                        }
+                        catch (Exception dieEx)
+                        {
+                            Debug.LogWarning($"[RuinaSimpleCoop] Unit death sync warning: {dieEx.Message}");
+                        }
                         continue;
                     }
 
@@ -336,9 +457,20 @@ namespace RuinaSimpleCoop.Features.BattleSync
                         {
                             unit.SetHp(dto.Hp);
                         }
-                        if (unit.breakDetail != null && unit.breakDetail.breakGauge != dto.BreakGauge)
+                        if (unit.breakDetail != null)
                         {
-                            unit.breakDetail.breakGauge = dto.BreakGauge;
+                            if (unit.breakDetail.breakGauge != dto.BreakGauge)
+                            {
+                                unit.breakDetail.breakGauge = dto.BreakGauge;
+                            }
+                            if (dto.BreakGauge <= 0 && unit.breakDetail.breakLife > 0)
+                            {
+                                unit.breakDetail.breakLife = 0;
+                            }
+                            else if (dto.BreakGauge > 0 && unit.breakDetail.breakLife <= 0)
+                            {
+                                unit.breakDetail.breakLife = 1;
+                            }
                         }
                         if (unit.cardSlotDetail != null && unit.cardSlotDetail.PlayPoint != dto.PlayPoint)
                         {
@@ -354,37 +486,75 @@ namespace RuinaSimpleCoop.Features.BattleSync
 
                 if (unit.IsDead()) continue;
 
-                // 1. Overwrite Speed Dice roll values & breaked state & update UI
-                if (unit.speedDiceResult != null && dto.SpeedValues != null)
+                // 1. Overwrite Speed Dice count, roll values & breaked state & update UI
+                if (!statsOnly && unit.speedDiceResult != null && dto.SpeedValues != null && dto.SpeedValues.Count > 0)
                 {
-                    int count = Math.Min(unit.speedDiceResult.Count, dto.SpeedValues.Count);
-                    for (int s = 0; s < count; s++)
+                    bool countChanged = unit.speedDiceResult.Count != dto.SpeedValues.Count;
+                    while (unit.speedDiceResult.Count < dto.SpeedValues.Count)
                     {
-                        if (unit.speedDiceResult[s] != null)
+                        unit.speedDiceResult.Add(new LOR_DiceSystem.SpeedDice());
+                    }
+                    while (unit.speedDiceResult.Count > dto.SpeedValues.Count)
+                    {
+                        unit.speedDiceResult.RemoveAt(unit.speedDiceResult.Count - 1);
+                    }
+
+                    // Ensure cardSlotDetail.cardAry has enough slots for all synced Speed Dice
+                    if (unit.cardSlotDetail != null && unit.cardSlotDetail.cardAry != null)
+                    {
+                        while (unit.cardSlotDetail.cardAry.Count < dto.SpeedValues.Count)
                         {
-                            unit.speedDiceResult[s].value = dto.SpeedValues[s];
-                            if (dto.SpeedBreaked != null && s < dto.SpeedBreaked.Count)
-                            {
-                                unit.speedDiceResult[s].breaked = dto.SpeedBreaked[s];
-                            }
+                            unit.cardSlotDetail.cardAry.Add(null);
                         }
+                    }
+
+                    for (int s = 0; s < dto.SpeedValues.Count; s++)
+                    {
+                        if (unit.speedDiceResult[s] == null)
+                        {
+                            unit.speedDiceResult[s] = new LOR_DiceSystem.SpeedDice();
+                        }
+                        bool isBreaked = dto.SpeedBreaked != null && s < dto.SpeedBreaked.Count && dto.SpeedBreaked[s];
+                        unit.speedDiceResult[s].value = dto.SpeedValues[s];
+                        unit.speedDiceResult[s].breaked = isBreaked;
+                        unit.speedDiceResult[s].isControlable = !isBreaked;
                     }
 
                     if (unit.view != null && unit.view.speedDiceSetterUI != null)
                     {
+                        if (countChanged)
+                        {
+                            unit.view.speedDiceSetterUI.SetSpeedDicesBeforeRoll(unit.speedDiceResult, unit.faction);
+                        }
                         unit.view.speedDiceSetterUI.SetSpeedDicesAfterRoll(unit.speedDiceResult);
                     }
                 }
 
                 // 2. Reconcile Librarian hand cards to match Host exactly
-                if ((Faction)dto.Faction == Faction.Player && unit.allyCardDetail != null && dto.HandCardIds != null && dto.HandCardIds.Count > 0)
+                if (!statsOnly && (Faction)dto.Faction == Faction.Player && unit.allyCardDetail != null && dto.HandCardIds != null && dto.HandCardIds.Count > 0)
                 {
                     ReconcileHandCards(unit, dto.HandCardIds, dto.HandCardPackageIds);
                 }
+
+                // 3. Refresh bottom HP / Stagger / Light / Emotion HUD after stat reconciliation
+                try
+                {
+                    unit.view?.unitBottomStatUI?.UpdateStatUI(
+                        unit.hp,
+                        unit.breakDetail != null ? unit.breakDetail.breakGauge : 0,
+                        unit.bufListDetail?.GetBufUIDataList());
+                }
+                catch { }
             }
+
+            try
+            {
+                BattleManagerUI.Instance?.ui_unitListInfoSummary?.UpdateCharacterProfileAll();
+            }
+            catch { }
         }
 
-        private static void ReconcileKeywordBufs(BattleUnitModel unit, List<UnitKeywordBufDto> desiredBufs)
+        internal static void ReconcileKeywordBufs(BattleUnitModel unit, List<UnitKeywordBufDto> desiredBufs)
         {
             var detail = unit?.bufListDetail;
             if (detail == null || desiredBufs == null) return;
@@ -529,7 +699,7 @@ namespace RuinaSimpleCoop.Features.BattleSync
                 var dto = enemyCards[i];
                 var enemy = bom.GetUnitWithIndex(Faction.Enemy, dto.EnemyUnitIndex);
                 var target = bom.GetUnitWithIndex((Faction)dto.TargetFaction, dto.TargetUnitIndex);
-                if (enemy == null || target == null || enemy.cardSlotDetail == null) continue;
+                if (enemy == null || enemy.IsDead() || target == null || target.IsDead() || enemy.cardSlotDetail == null) continue;
 
                 var lorId = string.IsNullOrEmpty(dto.CardPackageId) ? new LorId(dto.CardId) : new LorId(dto.CardPackageId, dto.CardId);
                 BattleDiceCardModel card = null;

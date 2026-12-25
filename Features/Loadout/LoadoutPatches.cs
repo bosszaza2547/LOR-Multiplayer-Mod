@@ -480,16 +480,54 @@ namespace RuinaSimpleCoop.Features.Loadout
         {
             if (!ShouldIntercept()) return true;
 
-            var ownerUnit = UnitOwnershipService.GetBookOwner(__instance);
-            if (ownerUnit != null && !UnitOwnershipService.CanLocalPlayerModifyUnit(ownerUnit, out string ownerName))
+            var popup = global::UI.UIPassiveSuccessionPopup.Instance;
+            bool popupOpen = popup != null && popup.IsOpened();
+            var activePopupBook = popupOpen ? popup.CurrentBookModel : null;
+
+            if (CoopSessionState.Role == CoopRole.Client)
             {
-                CoopSessionState.StatusMessage = $"Read-only: Cannot modify {ownerName}'s passives.";
+                // UIPassiveSuccessionPopup loops over ALL books in BookInventoryModel on Apply.
+                // Only send one PassiveSyncRequest for the book actually being edited, and suppress
+                // local originData commits across all books until Host validates & broadcasts back.
+                if (activePopupBook != null)
+                {
+                    if (ReferenceEquals(__instance, activePopupBook))
+                    {
+                        var activeOwner = UnitOwnershipService.GetBookOwner(activePopupBook);
+                        if (activeOwner != null)
+                        {
+                            if (!UnitOwnershipService.CanLocalPlayerModifyUnit(activeOwner, out string ownerName))
+                            {
+                                CoopSessionState.StatusMessage = $"Read-only: Cannot modify {ownerName}'s passives.";
+                            }
+                            else
+                            {
+                                SharedInventoryService.ClientSendPassiveSync(activeOwner, activePopupBook);
+                            }
+                        }
+                    }
+                    return false;
+                }
+
+                var ownerUnit = UnitOwnershipService.GetBookOwner(__instance);
+                if (ownerUnit != null)
+                {
+                    if (!UnitOwnershipService.CanLocalPlayerModifyUnit(ownerUnit, out string ownerName))
+                    {
+                        CoopSessionState.StatusMessage = $"Read-only: Cannot modify {ownerName}'s passives.";
+                        return false;
+                    }
+                    SharedInventoryService.ClientSendPassiveSync(ownerUnit, __instance);
+                    return false;
+                }
                 return false;
             }
 
-            if (CoopSessionState.Role == CoopRole.Client && ownerUnit != null)
+            // Host: enforce ownership on the target book
+            var hostOwner = UnitOwnershipService.GetBookOwner(__instance);
+            if (hostOwner != null && !UnitOwnershipService.CanLocalPlayerModifyUnit(hostOwner, out string hostOwnerName))
             {
-                SharedInventoryService.ClientSendPassiveSync(ownerUnit, __instance);
+                CoopSessionState.StatusMessage = $"Read-only: Cannot modify {hostOwnerName}'s passives.";
                 return false;
             }
 
@@ -501,6 +539,15 @@ namespace RuinaSimpleCoop.Features.Loadout
         private static void ApplyPassiveSuccession_Postfix(BookModel __instance)
         {
             if (CoopSessionState.Role != CoopRole.Host || CoopSessionState.IsApplyingNetworkSync) return;
+
+            // When UIPassiveSuccessionPopup commits all books in inventory, only save & broadcast
+            // once for the actually edited book instead of spamming every librarian across all floors.
+            var popup = global::UI.UIPassiveSuccessionPopup.Instance;
+            if (popup != null && popup.IsOpened() && popup.CurrentBookModel != null && !ReferenceEquals(__instance, popup.CurrentBookModel))
+            {
+                return;
+            }
+
             var ownerUnit = UnitOwnershipService.GetBookOwner(__instance);
             if (ownerUnit != null && UnitOwnershipService.TryLocateUnit(ownerUnit, out SephirahType sep, out int slotIdx))
             {

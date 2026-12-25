@@ -168,12 +168,32 @@ namespace RuinaSimpleCoop.Features.Roster
             AccessTools.FieldRefAccess<global::UI.UICardPanel, global::UI.UILibrarianInfoInCardPhase>("librarianInfoPanel");
         private static readonly AccessTools.FieldRef<global::UI.UIInvenCardListScroll, int> InvenScrollCurRowRef =
             AccessTools.FieldRefAccess<global::UI.UIInvenCardListScroll, int>("curRow");
+        private static readonly AccessTools.FieldRef<global::UI.UIInvenCardListScroll, UICustomScrollBar> InvenScrollBarRef =
+            AccessTools.FieldRefAccess<global::UI.UIInvenCardListScroll, UICustomScrollBar>("scrollBar");
+        private static readonly AccessTools.FieldRef<UICustomScrollBar, float> CustomScrollBarValueRef =
+            AccessTools.FieldRefAccess<UICustomScrollBar, float>("value");
+        private static readonly AccessTools.FieldRef<global::UI.UIInvenCardListScroll, UnitDataModel> InvenScrollUnitDataRef =
+            AccessTools.FieldRefAccess<global::UI.UIInvenCardListScroll, UnitDataModel>("_unitdata");
         private static readonly System.Reflection.MethodInfo InvenScrollGetMaxRowMethod =
             AccessTools.Method(typeof(global::UI.UIInvenCardListScroll), "GetMaxRow");
         private static readonly System.Reflection.MethodInfo InvenScrollUpdatePageButtonsMethod =
             AccessTools.Method(typeof(global::UI.UIInvenCardListScroll), "UpdatePageButtons");
+        private static readonly System.Reflection.MethodInfo InvenScrollGetCurrentPageListMethod =
+            AccessTools.Method(typeof(global::UI.UIInvenCardListScroll), "GetCurrentPageList");
         private static readonly AccessTools.FieldRef<global::UI.UIEquipPageInventoryPanel, global::UI.UIEquipPageScrollList> EquipPanelScrollRef =
             AccessTools.FieldRefAccess<global::UI.UIEquipPageInventoryPanel, global::UI.UIEquipPageScrollList>("_equipPageScrollListPanel");
+        private static readonly AccessTools.FieldRef<global::UI.UIEquipPageScrollList, UnityEngine.UI.ScrollRect> EquipScrollRectRef =
+            AccessTools.FieldRefAccess<global::UI.UIEquipPageScrollList, UnityEngine.UI.ScrollRect>("scrollrect_SlotList");
+        private static readonly AccessTools.FieldRef<global::UI.UIEquipPageScrollList, UnityEngine.UI.Scrollbar> EquipScrollbarRef =
+            AccessTools.FieldRefAccess<global::UI.UIEquipPageScrollList, UnityEngine.UI.Scrollbar>("scrollbar");
+        private static readonly AccessTools.FieldRef<global::UI.UIEquipPageScrollList, RectTransform> EquipScrollRootRef =
+            AccessTools.FieldRefAccess<global::UI.UIEquipPageScrollList, RectTransform>("rect_slotListRoot");
+        private static readonly AccessTools.FieldRef<global::UI.UIEquipPageScrollList, int> EquipScrollSlotCountRef =
+            AccessTools.FieldRefAccess<global::UI.UIEquipPageScrollList, int>("currentslotcount");
+        private static readonly AccessTools.FieldRef<global::UI.UIEquipPageScrollList, UnitDataModel> EquipScrollUnitRef =
+            AccessTools.FieldRefAccess<global::UI.UIEquipPageScrollList, UnitDataModel>("_selectedUnit");
+        private static readonly AccessTools.FieldRef<global::UI.UICharacterList, global::UI.UICharacterSlot> CharListCurrentSelectedRef =
+            AccessTools.FieldRefAccess<global::UI.UICharacterList, global::UI.UICharacterSlot>("currentSelectedSlot");
         private static readonly AccessTools.FieldRef<global::UI.UILibrarianInfoPanel, global::UI.UILibrarianAppearanceInfoPanel> LibInfoAppearancePanelRef =
             AccessTools.FieldRefAccess<global::UI.UILibrarianInfoPanel, global::UI.UILibrarianAppearanceInfoPanel>("LibrarianAppearanceInfoPanel");
         private static readonly AccessTools.FieldRef<global::UI.UILibrarianAppearanceInfoPanel, global::UI.UIGiftInventory> AppearanceGiftInvenRef =
@@ -343,7 +363,10 @@ namespace RuinaSimpleCoop.Features.Roster
 
                     case global::UI.UIPhase.Librarian_CardList:
                     {
-                        RefreshCharacterListInPlace(charListPanel, currentSep, prevSelectedSlot);
+                        if (reloadPortraits)
+                        {
+                            RefreshCharacterListInPlace(charListPanel, currentSep, prevSelectedSlot);
+                        }
 
                         var cardPanel = ctrl.GetUIPanel(global::UI.UIPanelType.Page) as global::UI.UICardPanel;
                         if (cardPanel != null && cardPanel.IsActivated && selectedUnit != null)
@@ -354,16 +377,71 @@ namespace RuinaSimpleCoop.Features.Roster
                             var invenScroll = CardPanelInvenScrollRef != null ? CardPanelInvenScrollRef(cardPanel) : null;
                             if (invenScroll != null && InventoryModel.Instance != null)
                             {
-                                int savedRow = InvenScrollCurRowRef != null ? InvenScrollCurRowRef(invenScroll) : 0;
-                                invenScroll.SetData(InventoryModel.Instance.GetCardList(), selectedUnit);
-                                if (InvenScrollCurRowRef != null && savedRow > 0)
+                                var currentScrollUnit = InvenScrollUnitDataRef != null ? InvenScrollUnitDataRef(invenScroll) : null;
+                                bool otherUnitOnlyChanged = singlePortraitUnit != null && !ReferenceEquals(singlePortraitUnit, selectedUnit);
+                                bool sameUnitIncrementalUpdate = ReferenceEquals(currentScrollUnit, selectedUnit) &&
+                                                                 (!reloadPortraits || otherUnitOnlyChanged);
+
+                                if (sameUnitIncrementalUpdate)
                                 {
-                                    int maxRow = InvenScrollGetMaxRowMethod != null
-                                        ? (int)InvenScrollGetMaxRowMethod.Invoke(invenScroll, null)
-                                        : savedRow;
-                                    InvenScrollCurRowRef(invenScroll) = Math.Min(savedRow, Math.Max(0, maxRow));
-                                    InvenScrollUpdatePageButtonsMethod?.Invoke(invenScroll, null);
+                                    // For Combat Page add/remove/empty-deck deltas, NEVER call SetData() —
+                                    // SetData() resets curRow & scrollBar to top. RefreshCardSlotsByInven()
+                                    // updates all visible card counts in-place without touching scroll or filters!
                                     invenScroll.RefreshCardSlotsByInven();
+                                }
+                                else
+                                {
+                                    int savedRow = InvenScrollCurRowRef != null ? InvenScrollCurRowRef(invenScroll) : 0;
+                                    var sb = InvenScrollBarRef != null ? InvenScrollBarRef(invenScroll) : null;
+                                    Vector2 savedWinPos = (sb != null && sb.scrollWindow != null) ? sb.scrollWindow.anchoredPosition : Vector2.zero;
+                                    float savedSbVal = (sb != null && sb.scrollbar != null) ? sb.scrollbar.value : 0f;
+                                    float savedRectNorm = (sb != null && sb.scrollRect != null) ? sb.scrollRect.verticalNormalizedPosition : 1f;
+                                    float savedInternalVal = (sb != null && CustomScrollBarValueRef != null) ? CustomScrollBarValueRef(sb) : 0f;
+                                    bool hadScrollPos = savedRow > 0 || savedWinPos.y != 0f || savedSbVal > 0f;
+
+                                    invenScroll.SetData(InventoryModel.Instance.GetCardList(), selectedUnit);
+
+                                    if (hadScrollPos)
+                                    {
+                                        int maxRow = InvenScrollGetMaxRowMethod != null
+                                            ? (int)InvenScrollGetMaxRowMethod.Invoke(invenScroll, null)
+                                            : savedRow;
+                                        int clampedRow = Math.Min(Math.Max(0, savedRow), Math.Max(0, maxRow));
+                                        if (InvenScrollCurRowRef != null)
+                                        {
+                                            InvenScrollCurRowRef(invenScroll) = clampedRow;
+                                        }
+
+                                        if (sb != null)
+                                        {
+                                            if (CustomScrollBarValueRef != null) CustomScrollBarValueRef(sb) = savedInternalVal;
+                                            sb.SetWindowPosition(savedWinPos.x, savedWinPos.y);
+                                            if (sb.scrollRect != null)
+                                            {
+                                                sb.scrollRect.verticalNormalizedPosition = savedRectNorm;
+                                            }
+                                            if (sb.scrollbar != null)
+                                            {
+                                                float targetVal = maxRow > 0 ? Mathf.Clamp01((float)clampedRow / maxRow) : savedSbVal;
+                                                sb.scrollbar.SetValueWithoutNotify(targetVal);
+                                            }
+                                        }
+
+                                        if (InvenScrollCurRowRef != null)
+                                        {
+                                            InvenScrollCurRowRef(invenScroll) = clampedRow;
+                                        }
+                                        InvenScrollUpdatePageButtonsMethod?.Invoke(invenScroll, null);
+                                        if (InvenScrollGetCurrentPageListMethod != null)
+                                        {
+                                            var pageCards = InvenScrollGetCurrentPageListMethod.Invoke(invenScroll, null) as List<DiceCardItemModel>;
+                                            if (pageCards != null)
+                                            {
+                                                invenScroll.SetCardsData(pageCards);
+                                            }
+                                        }
+                                        invenScroll.RefreshCardSlotsByInven();
+                                    }
                                 }
                             }
 
@@ -375,18 +453,49 @@ namespace RuinaSimpleCoop.Features.Roster
 
                     case global::UI.UIPhase.Main_ItemList:
                     {
-                        RefreshCharacterListInPlace(charListPanel, currentSep, prevSelectedSlot);
+                        if (reloadPortraits)
+                        {
+                            RefreshCharacterListInPlace(charListPanel, currentSep, prevSelectedSlot);
+                        }
 
                         var equipPanel = ctrl.GetUIPanel(global::UI.UIPanelType.ItemList) as global::UI.UIEquipPageInventoryPanel;
                         if (equipPanel != null && equipPanel.IsActivated && selectedUnit != null)
                         {
-                            var scrollList = EquipPanelScrollRef != null ? EquipPanelScrollRef(equipPanel) : null;
-                            if (scrollList != null && BookInventoryModel.Instance != null)
+                            if (reloadPortraits)
                             {
-                                scrollList.SetData(BookInventoryModel.Instance.GetBookList_equip(), selectedUnit, false);
+                                var scrollList = EquipPanelScrollRef != null ? EquipPanelScrollRef(equipPanel) : null;
+                                if (scrollList != null && BookInventoryModel.Instance != null)
+                                {
+                                    var scrollRect = EquipScrollRectRef != null ? EquipScrollRectRef(scrollList) : null;
+                                    var scrollbar = EquipScrollbarRef != null ? EquipScrollbarRef(scrollList) : null;
+                                    var slotRoot = EquipScrollRootRef != null ? EquipScrollRootRef(scrollList) : null;
+                                    var currentEquipUnit = EquipScrollUnitRef != null ? EquipScrollUnitRef(scrollList) : null;
+
+                                    if (ReferenceEquals(currentEquipUnit, selectedUnit))
+                                    {
+                                        // Same librarian: refresh visible Key Page slots in-place without calling SetData()
+                                        // (which rebuilds layout and snaps the scrollbar back to top).
+                                        scrollList.UpdateSlotList();
+                                    }
+                                    else
+                                    {
+                                        float savedNormPos = scrollRect != null ? scrollRect.verticalNormalizedPosition : 1f;
+                                        float savedBarVal = scrollbar != null ? scrollbar.value : 0f;
+                                        Vector2 savedRootPos = slotRoot != null ? slotRoot.anchoredPosition : Vector2.zero;
+                                        int savedSlotCount = EquipScrollSlotCountRef != null ? EquipScrollSlotCountRef(scrollList) : 0;
+
+                                        scrollList.SetData(BookInventoryModel.Instance.GetBookList_equip(), selectedUnit, false);
+
+                                        if (EquipScrollSlotCountRef != null) EquipScrollSlotCountRef(scrollList) = savedSlotCount;
+                                        if (slotRoot != null) slotRoot.anchoredPosition = savedRootPos;
+                                        if (scrollRect != null) scrollRect.verticalNormalizedPosition = savedNormPos;
+                                        if (scrollbar != null) scrollbar.SetValueWithoutNotify(savedBarVal);
+                                        scrollList.UpdateSlotList();
+                                    }
+                                }
+                                equipPanel.UpdateLeftPanel();
+                                equipPanel.UpdateRightPanel();
                             }
-                            equipPanel.UpdateLeftPanel();
-                            equipPanel.UpdateRightPanel();
                         }
                         break;
                     }
@@ -423,9 +532,19 @@ namespace RuinaSimpleCoop.Features.Roster
             var targetSlot = charList.slotList[slotIndex];
             if (targetSlot != null)
             {
-                // IMPORTANT: Call charList.OnSelect(targetSlot) ONLY — NEVER charListPanel.OnSelect(targetSlot),
-                // because UILibrarianCharacterListPanel.OnSelect invokes UIController.CallUIPhase() which resets active screens!
-                charList.OnSelect(targetSlot);
+                // IMPORTANT: NEVER call charList.OnSelect(targetSlot) — UICharacterList.OnSelect invokes
+                // this.panel.OnSelect(slot) -> UIController.CallUIPhase(), which re-opens the active screen
+                // and resets EVERY scrollbar (Combat Pages, Key Pages, Librarian Info) back to the top!
+                if (CharListCurrentSelectedRef != null)
+                {
+                    var prev = CharListCurrentSelectedRef(charList);
+                    if (prev != null && !ReferenceEquals(prev, targetSlot))
+                    {
+                        prev.SetSelected(false);
+                    }
+                    CharListCurrentSelectedRef(charList) = targetSlot;
+                }
+                targetSlot.SetSelected(true);
             }
         }
 

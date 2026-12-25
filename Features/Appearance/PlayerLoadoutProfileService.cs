@@ -436,16 +436,13 @@ namespace RuinaSimpleCoop.Features.Appearance
                         floorDto.CurrentDeckIndex = book.GetCurrentDeckIndex();
 
                         floorDto.PassiveBookIds = new List<LorIdDto>();
-                        var pBooks = book.GetEquipedBookList(origin: false);
-                        if (pBooks != null)
+                        var pBooks = PassiveSuccessionHelper.GetPassiveSourceBooks(book, useReserved: false);
+                        for (int i = 0; i < pBooks.Count; i++)
                         {
-                            for (int i = 0; i < pBooks.Count; i++)
+                            var pbid = pBooks[i]?.GetBookClassInfoId();
+                            if (pbid != null && pbid != LorId.None)
                             {
-                                var pbid = pBooks[i]?.GetBookClassInfoId();
-                                if (pbid != null && pbid != LorId.None)
-                                {
-                                    floorDto.PassiveBookIds.Add(new LorIdDto { Id = pbid.id, PackageId = pbid.packageId ?? "" });
-                                }
+                                floorDto.PassiveBookIds.Add(new LorIdDto { Id = pbid.id, PackageId = pbid.packageId ?? "" });
                             }
                         }
 
@@ -792,14 +789,13 @@ namespace RuinaSimpleCoop.Features.Appearance
             if (chosenBook.ClassInfo != null) chosenBook.ClassInfo.canNotEquip = false;
             unit.EquipBook(chosenBook, false, false);
 
-            // Apply Passive Attribution + Activated Passive Filter
+            // Apply Passive Attribution + Attributed Passives
             if (floorDto.PassiveBookIds != null && floorDto.PassiveBookIds.Count > 0)
             {
                 try
                 {
-                    chosenBook.InitReservedDataForPassiveSuccession();
-                    chosenBook.ReleaseAllEquipedPassiveBooks(origin: false);
                     var usedPassiveBooks = new HashSet<BookModel> { chosenBook };
+                    var sourceBooks = new List<BookModel>();
 
                     for (int i = 0; i < floorDto.PassiveBookIds.Count; i++)
                     {
@@ -809,16 +805,15 @@ namespace RuinaSimpleCoop.Features.Appearance
                         var pBook = FindFreeBookForPlayerFCFS(ownerPlayerId, pClassId, excludeBook: chosenBook, alreadyPicked: usedPassiveBooks);
                         if (pBook != null)
                         {
-                            chosenBook.EquipGivePassiveBook(pBook);
+                            sourceBooks.Add(pBook);
                             usedPassiveBooks.Add(pBook);
                         }
                     }
 
-                    HostLobbyBackupService.ApplyPassiveFilterIfSpecified(
-                        chosenBook,
-                        floorDto.HasActivatedPassiveFilter,
-                        floorDto.ActivatedPassiveIds);
-                    chosenBook.ApplyPassiveSuccession();
+                    var desiredPassives = floorDto.HasActivatedPassiveFilter
+                        ? PassiveSuccessionHelper.ConvertDtosToLorIds(floorDto.ActivatedPassiveIds)
+                        : null;
+                    PassiveSuccessionHelper.ApplyPassives(chosenBook, sourceBooks, desiredPassives);
                 }
                 catch (Exception ex)
                 {

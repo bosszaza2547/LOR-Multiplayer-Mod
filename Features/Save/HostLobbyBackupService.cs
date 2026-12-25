@@ -266,9 +266,7 @@ namespace RuinaSimpleCoop.Features.Save
                     try { book.EmptyDeckToInventoryAll(); } catch { }
                     try
                     {
-                        book.InitReservedDataForPassiveSuccession();
-                        book.ReleaseAllEquipedPassiveBooks(origin: false);
-                        book.ApplyPassiveSuccession();
+                        PassiveSuccessionHelper.ClearAllPassives(book);
                     }
                     catch { }
                     try { unit.EquipBook(null, false, false); } catch { }
@@ -410,25 +408,7 @@ namespace RuinaSimpleCoop.Features.Save
 
         public static List<LorIdDto> CaptureActivatedPassiveIds(BookModel book)
         {
-            var result = new List<LorIdDto>();
-            if (book == null) return result;
-            try
-            {
-                var activeList = book.GetPassiveInfoList(onlyActivated: true);
-                if (activeList != null)
-                {
-                    for (int i = 0; i < activeList.Count; i++)
-                    {
-                        var pid = activeList[i]?.passive?.id;
-                        if (pid != null && pid != LorId.None)
-                        {
-                            result.Add(new LorIdDto { Id = pid.id, PackageId = pid.packageId ?? "" });
-                        }
-                    }
-                }
-            }
-            catch { }
-            return result;
+            return PassiveSuccessionHelper.CaptureAttributedPassiveIds(book, useReserved: false);
         }
 
         public static void ApplyPassiveFilterIfSpecified(BookModel targetBook, bool hasFilter, List<LorIdDto> activatedIds)
@@ -591,7 +571,7 @@ namespace RuinaSimpleCoop.Features.Save
                 snap.KeyPagePackageId = bid != null ? (bid.packageId ?? "") : "";
                 snap.CurrentDeckIndex = book.GetCurrentDeckIndex();
 
-                var passiveBooks = book.GetEquipedBookList(origin: false);
+                var passiveBooks = PassiveSuccessionHelper.GetPassiveSourceBooks(book, useReserved: false);
                 if (passiveBooks != null)
                 {
                     for (int i = 0; i < passiveBooks.Count; i++)
@@ -738,14 +718,13 @@ namespace RuinaSimpleCoop.Features.Save
                         if (book.ClassInfo != null) book.ClassInfo.canNotEquip = false;
                         unit.EquipBook(book, false, true);
 
-                        // Restore Passive Attribution + Activated Filter
+                        // Restore Passive Attribution + Attributed Passives
                         if (snap.PassiveBookInstanceIds != null && snap.PassiveBookInstanceIds.Count > 0)
                         {
                             try
                             {
-                                book.InitReservedDataForPassiveSuccession();
-                                book.ReleaseAllEquipedPassiveBooks(origin: false);
                                 var picked = new HashSet<BookModel> { book };
+                                var sourceBooks = new List<BookModel>();
                                 for (int i = 0; i < snap.PassiveBookInstanceIds.Count; i++)
                                 {
                                     BookModel pBook = BookInventoryModel.Instance.GetBookByInstanceId(snap.PassiveBookInstanceIds[i]);
@@ -760,12 +739,14 @@ namespace RuinaSimpleCoop.Features.Save
                                     }
                                     if (pBook != null)
                                     {
-                                        book.EquipGivePassiveBook(pBook);
+                                        sourceBooks.Add(pBook);
                                         picked.Add(pBook);
                                     }
                                 }
-                                ApplyPassiveFilterIfSpecified(book, snap.HasActivatedPassiveFilter, snap.ActivatedPassiveIds);
-                                book.ApplyPassiveSuccession();
+                                var desiredPassives = snap.HasActivatedPassiveFilter
+                                    ? PassiveSuccessionHelper.ConvertDtosToLorIds(snap.ActivatedPassiveIds)
+                                    : null;
+                                PassiveSuccessionHelper.ApplyPassives(book, sourceBooks, desiredPassives);
                             }
                             catch (Exception ex)
                             {

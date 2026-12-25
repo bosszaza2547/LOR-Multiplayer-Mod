@@ -26,6 +26,89 @@ namespace RuinaSimpleCoop.Features.EmotionEgo
             }
         }
 
+        [HarmonyPatch(typeof(EmotionBattleTeamModel), nameof(EmotionBattleTeamModel.CanUsingEgo))]
+        [HarmonyPostfix]
+        public static void EmotionBattleTeamModel_CanUsingEgo_Postfix(EmotionBattleTeamModel __instance, ref bool __result)
+        {
+            if (__result || CoopSessionState.Role == CoopRole.Offline || __instance == null) return;
+            if (__instance.faction != Faction.Player || __instance.emotionLevel < 3) return;
+
+            var alive = BattleObjectManager.instance?.GetAliveList(Faction.Player);
+            if (alive == null) return;
+            for (int i = 0; i < alive.Count; i++)
+            {
+                if (alive[i]?.personalEgoDetail != null && alive[i].personalEgoDetail.ExistsCard())
+                {
+                    __result = true;
+                    return;
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Personal-owned Floor E.G.O routing (SpecialCardListModel -> BattlePersonalEgoCardDetail)
+        // Vanilla BattleDiceCardUI.GetClickableState & BattlePlayingCardSlotDetail.AddCard
+        // route IsFloorEgo() cards to SpecialCardListModel. Since Co-op grants each player's
+        // picked Floor E.G.O to their own unit's personalEgoDetail, redirect those calls here.
+        // ------------------------------------------------------------------
+
+        [HarmonyPatch(typeof(SpecialCardListModel), nameof(SpecialCardListModel.ExistEgoCardHand))]
+        [HarmonyPostfix]
+        public static void SpecialCardListModel_ExistEgoCardHand_Postfix(BattleDiceCardModel card, ref bool __result)
+        {
+            if (__result || CoopSessionState.Role == CoopRole.Offline || card == null) return;
+            var hand = card.owner?.personalEgoDetail?.GetHand();
+            if (hand != null && hand.Contains(card))
+            {
+                __result = true;
+            }
+        }
+
+        [HarmonyPatch(typeof(SpecialCardListModel), nameof(SpecialCardListModel.UseCard))]
+        [HarmonyPrefix]
+        public static bool SpecialCardListModel_UseCard_Prefix(BattleDiceCardModel card)
+        {
+            if (CoopSessionState.Role == CoopRole.Offline || card == null) return true;
+            var detail = card.owner?.personalEgoDetail;
+            if (detail != null && detail.GetHand().Contains(card))
+            {
+                detail.UseCard(card);
+                return false;
+            }
+            return true;
+        }
+
+        [HarmonyPatch(typeof(SpecialCardListModel), nameof(SpecialCardListModel.SpendCard))]
+        [HarmonyPrefix]
+        public static bool SpecialCardListModel_SpendCard_Prefix(BattleDiceCardModel card, ref bool __result)
+        {
+            if (CoopSessionState.Role == CoopRole.Offline || card == null) return true;
+            var detail = card.owner?.personalEgoDetail;
+            var cardId = card.GetID();
+            if (detail != null && cardId != null && detail.ExistsCard(cardId.id))
+            {
+                __result = detail.SpendCard(card);
+                return false;
+            }
+            return true;
+        }
+
+        [HarmonyPatch(typeof(SpecialCardListModel), nameof(SpecialCardListModel.ReturnCardToHand))]
+        [HarmonyPrefix]
+        public static bool SpecialCardListModel_ReturnCardToHand_Prefix(BattleUnitModel unit, BattleDiceCardModel appliedCard)
+        {
+            if (CoopSessionState.Role == CoopRole.Offline || appliedCard == null) return true;
+            var owner = unit ?? appliedCard.owner;
+            var detail = owner?.personalEgoDetail;
+            var cardId = appliedCard.GetID();
+            if (detail != null && cardId != null && detail.ExistsCard(cardId.id))
+            {
+                detail.ReturnCardToHand(appliedCard);
+                return false;
+            }
+            return true;
+        }
+
         [HarmonyPatch(typeof(StageController), "RoundEndPhase_ChoiceEmotionCard")]
         [HarmonyPrefix]
         public static bool RoundEndPhase_ChoiceEmotionCard_Prefix(StageController __instance, ref bool __result)

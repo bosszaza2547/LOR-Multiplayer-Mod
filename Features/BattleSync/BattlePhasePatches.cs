@@ -16,6 +16,12 @@ namespace RuinaSimpleCoop.Features.BattleSync
     {
         private static int _lastHostSeededRound = -1;
         private static int _lastClientSeededRound = -1;
+        private static int _lastClientRanRoundStartSystem = -1;
+
+        public static bool HasClientRunRoundStartSystem(int roundTurn)
+        {
+            return _lastClientRanRoundStartSystem == roundTurn;
+        }
 
         [HarmonyPatch(typeof(StageController), nameof(StageController.StartBattle))]
         [HarmonyPrefix]
@@ -23,6 +29,7 @@ namespace RuinaSimpleCoop.Features.BattleSync
         {
             _lastHostSeededRound = -1;
             _lastClientSeededRound = -1;
+            _lastClientRanRoundStartSystem = -1;
 
             if (CoopSessionState.Role == CoopRole.Offline) return;
             BattleTurnSyncService.OnBattleStarted();
@@ -78,6 +85,22 @@ namespace RuinaSimpleCoop.Features.BattleSync
             return true;
         }
 
+        [HarmonyPatch(typeof(StageController), "RoundStartPhase_System")]
+        [HarmonyPostfix]
+        public static void RoundStartPhase_System_Postfix(StageController __instance)
+        {
+            if (__instance == null) return;
+            if (CoopSessionState.Role == CoopRole.Host && _lastHostSeededRound == __instance.RoundTurn)
+            {
+                BattleRoundStateSyncService.HostBroadcastPreRollStats();
+                return;
+            }
+            if (CoopSessionState.Role == CoopRole.Client && _lastClientSeededRound == __instance.RoundTurn)
+            {
+                _lastClientRanRoundStartSystem = __instance.RoundTurn;
+            }
+        }
+
         [HarmonyPatch(typeof(StageController), "ApplyEnemyCardPhase")]
         [HarmonyPostfix]
         public static void ApplyEnemyCardPhase_Postfix()
@@ -96,6 +119,13 @@ namespace RuinaSimpleCoop.Features.BattleSync
 
             if (CoopSessionState.Role == CoopRole.Host)
             {
+                // Do not let Space/click advance out of RoundStartPhase_System before it has run
+                // (e.g. while Host is waiting for Clients to finish loading into the battle scene).
+                var sc = StageController.Instance;
+                if (sc != null && sc.RoundTurn <= 1 && _lastHostSeededRound != sc.RoundTurn)
+                {
+                    return false;
+                }
                 BattleTurnSyncService.HostBroadcastRollDiceAction(0);
                 return true;
             }
@@ -130,13 +160,17 @@ namespace RuinaSimpleCoop.Features.BattleSync
 
         [HarmonyPatch(typeof(StageController), nameof(StageController.CompleteApplyingLibrarianCardPhase))]
         [HarmonyPrefix]
-        public static bool CompleteApplyingLibrarianCardPhase_Prefix(bool auto)
+        public static bool CompleteApplyingLibrarianCardPhase_Prefix(StageController __instance, bool auto, out bool __state)
         {
+            __state = __instance != null && __instance.Phase == StageController.StagePhase.ApplyLibrarianCardPhase;
             if (CoopSessionState.Role == CoopRole.Offline) return true;
 
             if (CoopSessionState.Role == CoopRole.Host)
             {
-                BattleTurnSyncService.HostBroadcastTurnStart(auto);
+                // Do NOT broadcast in Prefix! Vanilla CompleteApplyingLibrarianCardPhase(false) aborts
+                // if _bFirstInputEntered is still true, which previously sent TurnStart to Clients while
+                // Host stayed in Card Selection (causing Client to jump 1 round ahead!).
+                // Broadcast in Postfix ONLY when Host actually transitioned out of ApplyLibrarianCardPhase.
                 return true;
             }
 
@@ -152,6 +186,16 @@ namespace RuinaSimpleCoop.Features.BattleSync
             }
 
             return true;
+        }
+
+        [HarmonyPatch(typeof(StageController), nameof(StageController.CompleteApplyingLibrarianCardPhase))]
+        [HarmonyPostfix]
+        public static void CompleteApplyingLibrarianCardPhase_Postfix(StageController __instance, bool auto, bool __state)
+        {
+            if (CoopSessionState.Role != CoopRole.Host || !__state || __instance == null) return;
+            if (__instance.Phase == StageController.StagePhase.ApplyLibrarianCardPhase) return;
+
+            BattleTurnSyncService.HostBroadcastTurnStart(auto);
         }
 
         [HarmonyPatch(typeof(StageController), nameof(StageController.SetTimeLevel))]
@@ -255,12 +299,21 @@ namespace RuinaSimpleCoop.Features.BattleSync
             }
         }
 
+        [HarmonyPatch(typeof(BattleFinalEndUI), nameof(BattleFinalEndUI.OnSubmit))]
+        [HarmonyPrefix]
+        public static void BattleFinalEndUI_OnSubmit_Prefix()
+        {
+            if (CoopSessionState.Role != CoopRole.Host) return;
+            BattleTurnSyncService.HostBroadcastRollDiceAction(2);
+        }
+
         [HarmonyPatch(typeof(StageController), nameof(StageController.EndBattle))]
         [HarmonyPostfix]
         public static void EndBattle_Postfix()
         {
             _lastHostSeededRound = -1;
             _lastClientSeededRound = -1;
+            _lastClientRanRoundStartSystem = -1;
 
             if (CoopSessionState.Role == CoopRole.Offline) return;
             BattleTurnSyncService.OnBattleEnded();
@@ -272,6 +325,7 @@ namespace RuinaSimpleCoop.Features.BattleSync
         {
             _lastHostSeededRound = -1;
             _lastClientSeededRound = -1;
+            _lastClientRanRoundStartSystem = -1;
 
             if (CoopSessionState.Role == CoopRole.Offline) return;
             BattleTurnSyncService.OnBattleEnded();
@@ -286,6 +340,7 @@ namespace RuinaSimpleCoop.Features.BattleSync
             {
                 _lastHostSeededRound = -1;
                 _lastClientSeededRound = -1;
+                _lastClientRanRoundStartSystem = -1;
                 BattleTurnSyncService.OnBattleEnded();
             }
         }
